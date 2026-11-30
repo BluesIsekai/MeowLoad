@@ -1,0 +1,1345 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod bin_manager;
+mod commands;
+mod thumbnail;
+
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Disableable, Root, Theme, ThemeMode,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu, PopupMenuItem},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{runtime::Runtime, sync::mpsc};
+
+const CONTAINERS: &[&str] = &[
+    "mp4", "mkv", "webm", "mp3", "m4a", "flac", "wav", "aac", "opus",
+];
+const AUDIO_QUALITIES: &[&str] = &["0", "128K", "192K", "256K", "320K"];
+const SUBTITLE_MODES: &[&str] = &["Off", "Embed", "SRT file"];
+const BACKGROUND: u32 = 0x14121e;
+const SURFACE: u32 = 0x201c2d;
+const BORDER: u32 = 0x3b334c;
+const TEXT: u32 = 0xf5f2ff;
+const MUTED: u32 = 0xb3aec7;
+const ACCENT: u32 = 0xcbb4ff;
+const PEACH: u32 = 0xffbfbe;
+const MASCOT: &str = "mascot.svg";
+const PAW: &str = "paw.svg";
+const DOWNLOAD_ICON: &str = "download.svg";
+const TERMINAL_ICON: &str = "terminal.svg";
+
+struct MeowLoadAssets;
+
+impl AssetSource for MeowLoadAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        let bytes: &[u8] = match path {
+            MASCOT => include_bytes!("../assets/mascot.svg"),
+            PAW => include_bytes!("../assets/paw.svg"),
+            DOWNLOAD_ICON => include_bytes!("../assets/download.svg"),
+            TERMINAL_ICON => include_bytes!("../assets/terminal.svg"),
+            _ => return Ok(None),
+        };
+        Ok(Some(Cow::Borrowed(bytes)))
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok([MASCOT, PAW, DOWNLOAD_ICON, TERMINAL_ICON]
+            .into_iter()
+            .filter(|name| name.starts_with(path))
+            .map(SharedString::from)
+            .collect())
+    }
+}
+
+fn mascot_leap(frame: f32) -> f32 {
+    if frame < 0.7 {
+        let arc = frame / 0.7;
+        14. * 4. * arc * (1. - arc)
+    } else {
+        let arc = (frame - 0.7) / 0.3;
+        4. * 4. * arc * (1. - arc)
+    }
+}
+
+fn loading_indicator() -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .children((0usize..3).map(|index| {
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .bg(rgb(PEACH))
+                .with_animation(
+                    ("loading-dot", index),
+                    Animation::new(Duration::from_millis(950)).repeat(),
+                    move |dot, frame| {
+                        let phase = (frame - index as f32 * 0.14).rem_euclid(1.);
+                        let lift = (std::f32::consts::TAU * phase).sin().max(0.);
+                        dot.relative()
+                            .top(px(-3. * lift))
+                            .opacity(0.35 + 0.65 * lift)
+                    },
+                )
+        }))
+}
+
+fn format_bytes(bytes: f64) -> String {
+    match bytes {
+        bytes if bytes < 1024. => format!("{bytes:.0} B"),
+        bytes if bytes < 1_048_576. => format!("{:.1} KiB", bytes / 1024.),
+        bytes if bytes < 1_073_741_824. => format!("{:.1} MiB", bytes / 1_048_576.),
+        bytes => format!("{:.1} GiB", bytes / 1_073_741_824.),
+    }
+}
+
+fn transfer_stats(progress: &commands::DownloadProgressPayload) -> String {
+    let mut stats = Vec::new();
+    if let Some(percent) = progress.percentage {
+        stats.push(format!("{percent:.1}%"));
+    }
+    if let Some(bytes) = progress.downloaded_bytes {
+        let mut size = format_bytes(bytes);
+        if let Some(total) = progress.total_bytes {
+            let prefix = if progress.total_is_estimate { "~" } else { "" };
+            size.push_str(&format!(" / {prefix}{}", format_bytes(total)));
+        }
+        stats.push(size);
+    }
+    if let Some(speed) = progress.speed {
+        stats.push(format!("{}/s", format_bytes(speed)));
+    }
+    if let Some(eta) = progress.eta.filter(|eta| *eta > 0) {
+        let time = if eta >= 3600 {
+            format!("{}:{:02}:{:02}", eta / 3600, eta / 60 % 60, eta % 60)
+        } else {
+            format!("{}:{:02}", eta / 60, eta % 60)
+        };
+        stats.push(format!("ETA {time}"));
+    }
+    stats.join("   ·   ")
+}
+
+fn download_track(id: &str, percent: Option<f32>) -> impl IntoElement {
+    let fraction = percent
+        .filter(|percent| percent.is_finite())
+        .map(|percent| (percent / 100.).clamp(0., 1.));
+    let fill = div()
+        .h_full()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(rgb(0x9271ef), 0.),
+            linear_color_stop(rgb(ACCENT), 1.),
+        ));
+    div()
+        .id((ElementId::from("download-track"), id.to_owned()))
+        .h(px(6.))
+        .w_full()
+        .relative()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(rgb(BORDER))
+        .child(if let Some(fraction) = fraction {
+            fill.w(relative(fraction))
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .h_full()
+                        .w(relative(0.35))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(rgba(0xffffff00), 0.),
+                            linear_color_stop(rgba(0xffffff70), 0.55),
+                        ))
+                        .with_animation(
+                            "download-sheen",
+                            Animation::new(Duration::from_millis(1550)).repeat(),
+                            |sheen, frame| sheen.left(relative(-0.35 + 1.35 * frame)),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            fill.absolute()
+                .w(relative(0.25))
+                .with_animation(
+                    "download-pending",
+                    Animation::new(Duration::from_millis(1250)).repeat(),
+                    |segment, frame| segment.left(relative(-0.25 + 1.25 * frame)),
+                )
+                .into_any_element()
+        })
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Download {
+    id: String,
+    title: String,
+    #[serde(default)]
+    date: String,
+    #[serde(default)]
+    thumbnail: String,
+    output_dir: String,
+    status: String,
+    #[serde(skip)]
+    progress: Option<commands::DownloadProgressPayload>,
+}
+
+enum Event {
+    Activity(bool, String),
+    PreviewReady,
+    SetupProgress(bin_manager::DownloadProgress),
+    Setup(Result<bool, String>),
+    Inspected(String, Result<Value, String>),
+    Progress(commands::DownloadProgressPayload),
+    Failed(String, String),
+    Cancelled(String),
+}
+
+struct MeowLoad {
+    show_terminal: bool,
+    terminal_output: VecDeque<(u32, String)>,
+    terminal_scroll: ScrollHandle,
+    runtime: Runtime,
+    events: mpsc::UnboundedSender<Event>,
+    manager: Arc<commands::DownloadManager>,
+    url: Entity<InputState>,
+    folder: Entity<InputState>,
+    language: Entity<InputState>,
+    status: String,
+    ready: bool,
+    busy: bool,
+    mascot_leaps: usize,
+    media: Option<(String, Value)>,
+    heights: Vec<u64>,
+    container: usize,
+    quality: usize,
+    subtitles: usize,
+    search: Entity<InputState>,
+    filter: usize,
+    history: Vec<Download>,
+    history_path: Option<PathBuf>,
+}
+
+impl MeowLoad {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        cx.spawn(async move |view, cx| {
+            while let Some(event) = receiver.recv().await {
+                if view
+                    .update(cx, |view, cx| {
+                        view.handle(event);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let history_path = bin_manager::data_dir()
+            .ok()
+            .map(|path| path.join("history.json"));
+        let mut history: Vec<Download> = history_path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        for item in &mut history {
+            if item.status == "downloading" {
+                item.status = "interrupted".into();
+            }
+        }
+
+        let url = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a media URL"));
+        cx.subscribe(&url, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) && view.ready && !view.busy {
+                view.inspect(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search downloads"));
+        cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        let mut view = Self {
+            show_terminal: false,
+            terminal_output: VecDeque::new(),
+            terminal_scroll: ScrollHandle::new(),
+            search,
+            filter: 0,
+            runtime: Runtime::new().expect("start media runtime"),
+            events,
+            manager: Arc::new(commands::DownloadManager::new()),
+            url,
+            folder: cx.new(|cx| InputState::new(window, cx).placeholder("Downloads (default)")),
+            language: cx.new(|cx| InputState::new(window, cx).placeholder("en")),
+            status: String::new(),
+            ready: false,
+            busy: false,
+            mascot_leaps: 0,
+            media: None,
+            heights: Vec::new(),
+            container: 0,
+            quality: 0,
+            subtitles: 0,
+            history,
+            history_path,
+        };
+        view.setup();
+        view
+    }
+
+    fn append_terminal(&mut self, color: u32, output: &str) {
+        let time = chrono::Local::now().format("%H:%M:%S");
+        for line in output.lines() {
+            if self.terminal_output.len() == 500 {
+                self.terminal_output.pop_front();
+            }
+            let line: String = line.chars().take(4096).collect();
+            self.terminal_output
+                .push_back((color, format!("{time}  {line}")));
+        }
+        self.terminal_scroll.scroll_to_bottom();
+    }
+
+    fn terminal_view(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Terminal"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("Activity log for yt-dlp and FFmpeg"),
+                            ),
+                    )
+                    .child(
+                        Button::new("clear-terminal")
+                            .label("Clear output")
+                            .disabled(self.terminal_output.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.terminal_output.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("terminal-output")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.terminal_scroll)
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(0x100e18))
+                    .p_3()
+                    .font_family(if cfg!(windows) {
+                        "Consolas"
+                    } else {
+                        "monospace"
+                    })
+                    .text_sm()
+                    .when(self.terminal_output.is_empty(), |output| {
+                        output.child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child("Waiting for app activity…"),
+                        )
+                    })
+                    .children(self.terminal_output.iter().map(|(color, line)| {
+                        div()
+                            .min_h(px(18.))
+                            .text_color(rgb(*color))
+                            .child(line.clone())
+                    })),
+            )
+    }
+
+    fn import_history(&mut self, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import download history JSON".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = async {
+                let paths = selection
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                let Some(path) = paths.and_then(|paths| paths.into_iter().next()) else {
+                    return Ok(None);
+                };
+                cx.background_executor()
+                    .spawn(async move {
+                        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                        serde_json::from_slice::<Vec<Download>>(&bytes)
+                            .map(Some)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+            }
+            .await;
+            let _ = view.update(cx, |view, cx| {
+                match result {
+                    Ok(Some(items)) => {
+                        let mut ids: std::collections::HashSet<_> =
+                            view.history.iter().map(|item| item.id.clone()).collect();
+                        let mut count = 0;
+                        for mut item in items {
+                            if !ids.insert(item.id.clone()) {
+                                continue;
+                            }
+                            if item.status == "downloading" {
+                                item.status = "interrupted".into();
+                            }
+                            view.history.push(item);
+                            count += 1;
+                        }
+                        view.status = format!("Imported {count} downloads.");
+                        if count > 0 {
+                            view.persist();
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(error) => view.status = format!("Could not import history. {error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn setup(&mut self) {
+        self.busy = true;
+        self.status = "Checking yt-dlp and FFmpeg…".into();
+        self.append_terminal(ACCENT, "Checking yt-dlp and FFmpeg…");
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            let progress = events.clone();
+            let result = commands::check_and_prepare_binaries(move |update| {
+                let _ = progress.send(Event::SetupProgress(update));
+            })
+            .await;
+            let _ = events.send(Event::Setup(result));
+        });
+    }
+
+    fn inspect(&mut self, cx: &App) {
+        let url = self.url.read(cx).value().trim().to_owned();
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            self.status = "Enter an HTTP or HTTPS media URL.".into();
+            self.append_terminal(PEACH, "Enter an HTTP or HTTPS media URL.");
+            return;
+        }
+        self.busy = true;
+        self.media = None;
+        self.status = "Inspecting media…".into();
+        self.append_terminal(ACCENT, "[yt-dlp] Inspecting media…");
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            let result = commands::get_media_info(url.clone(), |error, line| {
+                let _ = events.send(Event::Activity(error, line));
+            })
+            .await;
+            let _ = events.send(Event::Inspected(url, result));
+        });
+    }
+
+    fn download(&mut self, cx: &App) {
+        let Some((url, media)) = &self.media else {
+            return;
+        };
+        let url = url.clone();
+        let title = media["title"].as_str().unwrap_or(&url).to_owned();
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_string();
+        let output_dir = self.folder.read(cx).value().trim().to_owned();
+        let container = CONTAINERS[self.container].to_owned();
+        let mut format = if self.container >= 3 {
+            format!("bestaudio/best:{}", AUDIO_QUALITIES[self.quality])
+        } else if let Some(height) = self
+            .quality
+            .checked_sub(1)
+            .and_then(|index| self.heights.get(index))
+        {
+            format!("bestvideo[height<={height}]+bestaudio/best[height<={height}]")
+        } else {
+            "best".to_owned()
+        };
+        if self.container < 3 && self.subtitles > 0 {
+            let language = self.language.read(cx).value();
+            let language = language.trim();
+            let language = if language.is_empty() { "en" } else { language };
+            let mode = if self.subtitles == 1 { "embed" } else { "file" };
+            format.push_str(&format!("|sub:{mode}:{language}"));
+        }
+        let thumbnail = media["thumbnail"].as_str().unwrap_or_default().to_owned();
+        self.append_terminal(ACCENT, &format!("[yt-dlp] Starting download: {title}"));
+        self.history.insert(
+            0,
+            Download {
+                id: id.clone(),
+                title,
+                date: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                thumbnail,
+                output_dir: output_dir.clone(),
+                status: "downloading".into(),
+                progress: None,
+            },
+        );
+        self.persist();
+        let events = self.events.clone();
+        let manager = self.manager.clone();
+        self.runtime.spawn(async move {
+            let progress = events.clone();
+            let activity = events.clone();
+            if let Err(error) = commands::start_download(
+                move |update| {
+                    let _ = progress.send(Event::Progress(update));
+                },
+                move |error, line| {
+                    let _ = activity.send(Event::Activity(error, line));
+                },
+                id.clone(),
+                url,
+                format,
+                output_dir,
+                container,
+                &manager,
+            )
+            .await
+            {
+                let _ = events.send(Event::Failed(id, error));
+            }
+        });
+    }
+
+    fn persist(&mut self) {
+        let Some(path) = &self.history_path else {
+            return;
+        };
+        let result = (|| -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let temp = path.with_extension("tmp");
+            std::fs::write(&temp, serde_json::to_vec_pretty(&self.history)?)?;
+            std::fs::rename(temp, path)
+        })();
+        if let Err(error) = result {
+            self.status = format!("Could not save download history. {error}");
+            self.append_terminal(PEACH, &self.status.clone());
+        }
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Activity(is_error, message) => {
+                self.append_terminal(if is_error { PEACH } else { TEXT }, &message);
+            }
+            Event::PreviewReady => {}
+            Event::SetupProgress(progress) => {
+                let downloaded = progress.downloaded_bytes / 1_048_576;
+                let total = progress.total_bytes / 1_048_576;
+                self.status = if total == 0 {
+                    format!("Downloading {} · {downloaded} MiB", progress.binary_name)
+                } else {
+                    format!(
+                        "Downloading {} · {downloaded} / {total} MiB",
+                        progress.binary_name
+                    )
+                };
+            }
+            Event::Setup(result) => {
+                self.busy = false;
+                self.ready = result.is_ok();
+                self.status = result.err().unwrap_or_default();
+                if self.ready {
+                    self.append_terminal(ACCENT, "yt-dlp and FFmpeg are ready.");
+                } else {
+                    self.append_terminal(PEACH, &self.status.clone());
+                }
+            }
+            Event::Inspected(url, result) => {
+                self.busy = false;
+                match result {
+                    Ok(media) => {
+                        self.append_terminal(ACCENT, "[yt-dlp] Media inspection complete.");
+                        self.heights = media["formats"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|format| {
+                                format["vcodec"]
+                                    .as_str()
+                                    .is_some_and(|codec| codec != "none")
+                            })
+                            .filter_map(|format| format["height"].as_u64())
+                            .collect();
+                        self.heights.sort_unstable_by(|a, b| b.cmp(a));
+                        self.heights.dedup();
+                        self.quality = 0;
+                        if let Some(source) = media["thumbnail"].as_str().map(str::to_owned) {
+                            let events = self.events.clone();
+                            self.runtime.spawn(async move {
+                                if thumbnail::cache(&source).await.is_some() {
+                                    let _ = events.send(Event::PreviewReady);
+                                }
+                            });
+                        }
+                        self.media = Some((url, media));
+                        self.status.clear();
+                    }
+                    Err(error) => {
+                        self.append_terminal(PEACH, &error);
+                        self.status = error;
+                    }
+                }
+            }
+            Event::Progress(progress) => {
+                if let Some(item) = self
+                    .history
+                    .iter_mut()
+                    .find(|item| item.id == progress.id && item.status == "downloading")
+                {
+                    let terminal = progress.status != "downloading";
+                    if progress.status == "error" {
+                        self.status = progress
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "yt-dlp could not complete the download.".into());
+                    }
+                    item.status.clone_from(&progress.status);
+                    item.progress = Some(progress);
+                    if terminal {
+                        let success = item.status == "finished";
+                        let message = if success {
+                            format!("[yt-dlp] Download completed: {}", item.title)
+                        } else {
+                            format!("[yt-dlp] Download failed: {}", item.title)
+                        };
+                        self.append_terminal(if success { ACCENT } else { PEACH }, &message);
+                        self.persist();
+                    }
+                }
+            }
+            Event::Failed(id, error) => {
+                self.append_terminal(PEACH, &error);
+                self.status = error;
+                if let Some(item) = self.history.iter_mut().find(|item| item.id == id) {
+                    item.status = "error".into();
+                }
+                self.persist();
+            }
+            Event::Cancelled(id) => {
+                if let Some(item) = self.history.iter_mut().find(|item| item.id == id) {
+                    item.status = "cancelled".into();
+                    let message = format!("[yt-dlp] Download cancelled: {}", item.title);
+                    self.append_terminal(MUTED, &message);
+                }
+                self.persist();
+            }
+        }
+    }
+}
+
+fn option_menu(
+    id: &'static str,
+    label: &str,
+    choices: Vec<String>,
+    selected: usize,
+    apply: fn(&mut MeowLoad, usize),
+    cx: &Context<MeowLoad>,
+) -> impl IntoElement {
+    let view = cx.weak_entity();
+    Button::new(id)
+        .label(format!("{label} · {}", choices[selected]))
+        .dropdown_menu(move |menu, _, _| {
+            choices
+                .iter()
+                .enumerate()
+                .fold(menu, |menu, (index, choice)| {
+                    let view = view.clone();
+                    menu.item(
+                        PopupMenuItem::new(choice.clone())
+                            .checked(index == selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    apply(view, index);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
+        })
+}
+
+impl MeowLoad {
+    fn downloads_view(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded_xl()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(SURFACE))
+        };
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().text_color(rgb(MUTED)).child(label))
+                .child(Input::new(input))
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .max_w(px(1040.))
+            .mx_auto()
+            .px_6()
+            .py_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("mascot")
+                            .relative()
+                            .size(px(48.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(0x332440))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.mascot_leaps += 1;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                svg()
+                                    .path(MASCOT)
+                                    .absolute()
+                                    .left(px(5.))
+                                    .size(px(38.))
+                                    .text_color(rgb(PEACH))
+                                    .with_animation(
+                                        ("mascot-leap", self.mascot_leaps),
+                                        Animation::new(Duration::from_millis(560)),
+                                        |cat, frame| cat.top(px(5. - 0.6 * mascot_leap(frame))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("MeowLoad"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("Video and audio downloader"),
+                            ),
+                    ),
+            )
+            .child(
+                Button::new("open-downloads")
+                    .label("Open downloads")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Err(error) =
+                            commands::open_file_location(&this.folder.read(cx).value())
+                        {
+                            this.status = error;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .with_animation(
+                "header-entrance",
+                Animation::new(Duration::from_millis(260)),
+                |header, frame| header.opacity(0.45 + 0.55 * frame),
+            );
+        let mut page = div()
+            .w_full()
+            .max_w(px(1040.))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .p_6()
+            .child(
+                panel()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Add a download"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_3()
+                            .child(field("Media URL", &self.url))
+                            .child(
+                                Button::new("inspect")
+                                    .primary()
+                                    .label(if self.ready && self.busy {
+                                        "Inspecting"
+                                    } else {
+                                        "Inspect"
+                                    })
+                                    .disabled(!self.ready || self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inspect(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+
+        if !self.status.is_empty() {
+            let status = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(self.busy, |status| status.child(loading_indicator()))
+                .child(div().min_w(px(0.)).child(self.status.clone()));
+            page = page.child(panel().py_3().child(status).when(
+                !self.ready && !self.busy,
+                |row| {
+                    row.child(Button::new("retry-setup").label("Retry setup").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.setup();
+                            cx.notify();
+                        }),
+                    ))
+                },
+            ));
+        }
+
+        if let Some((url, media)) = &self.media {
+            let audio = self.container >= 3;
+            let quality_choices = if audio {
+                std::iter::once("Best audio".to_owned())
+                    .chain(AUDIO_QUALITIES[1..].iter().map(|rate| rate.to_string()))
+                    .collect()
+            } else {
+                std::iter::once("Best video".to_owned())
+                    .chain(self.heights.iter().map(|height| format!("{height}p")))
+                    .collect()
+            };
+            page = page.child(
+                panel()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(media["title"].as_str().unwrap_or(url).to_owned()),
+                    )
+                    .when_some(
+                        media["thumbnail"]
+                            .as_str()
+                            .and_then(thumbnail::path)
+                            .filter(|path| path.is_file()),
+                        |card, path| card.child(img(path).w(px(176.)).h(px(99.)).rounded_lg()),
+                    )
+                    .when_some(media["duration_string"].as_str(), |card, duration| {
+                        card.child(format!("Duration · {duration}"))
+                    })
+                    .when_some(
+                        media["uploader"]
+                            .as_str()
+                            .or_else(|| media["channel"].as_str()),
+                        |card, uploader| {
+                            card.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(uploader.to_owned()),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(option_menu(
+                                "format",
+                                "Format",
+                                CONTAINERS
+                                    .iter()
+                                    .map(|format| format.to_uppercase())
+                                    .collect(),
+                                self.container,
+                                |view, index| {
+                                    view.container = index;
+                                    view.quality = 0;
+                                },
+                                cx,
+                            ))
+                            .child(option_menu(
+                                "quality",
+                                "Quality",
+                                quality_choices,
+                                self.quality,
+                                |view, index| view.quality = index,
+                                cx,
+                            ))
+                            .when(!audio, |row| {
+                                row.child(option_menu(
+                                    "subtitles",
+                                    "Subtitles",
+                                    SUBTITLE_MODES.iter().map(|mode| mode.to_string()).collect(),
+                                    self.subtitles,
+                                    |view, index| view.subtitles = index,
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_3()
+                            .child(field("Save to", &self.folder))
+                            .when(!audio && self.subtitles > 0, |row| {
+                                row.child(field("Subtitle language", &self.language))
+                            })
+                            .child(
+                                Button::new("download")
+                                    .primary()
+                                    .label("Download")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.download(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .with_animation(
+                        "preview-entrance",
+                        Animation::new(Duration::from_millis(220)),
+                        |card, frame| card.opacity(frame).relative().top(px(8. * (1. - frame))),
+                    ),
+            );
+        }
+
+        let mut downloads = panel().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Downloads"),
+                )
+                .child(
+                    Button::new("import")
+                        .label("Import history")
+                        .on_click(cx.listener(|view, _, _, cx| view.import_history(cx))),
+                )
+                .child(
+                    Button::new("clear")
+                        .label("Clear history")
+                        .disabled(self.history.iter().all(|item| item.status == "downloading"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.history.retain(|item| item.status == "downloading");
+                            this.persist();
+                            cx.notify();
+                        })),
+                ),
+        );
+        let active_count = self
+            .history
+            .iter()
+            .filter(|item| item.status == "downloading")
+            .count();
+        let filters = [
+            "All".to_owned(),
+            format!("Queue ({active_count})"),
+            "Completed".to_owned(),
+            "Issues".to_owned(),
+        ];
+        downloads = downloads.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .children(filters.into_iter().enumerate().map(|(index, label)| {
+                    Button::new(("history-filter", index))
+                        .label(label)
+                        .when(index == self.filter, |button| button.primary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.filter = index;
+                            cx.notify();
+                        }))
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(125.))
+                        .child(Input::new(&self.search)),
+                ),
+        );
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let mut visible = self
+            .history
+            .iter()
+            .filter(|item| item.status == "downloading")
+            .chain(
+                self.history
+                    .iter()
+                    .filter(|item| item.status != "downloading"),
+            )
+            .filter(|item| {
+                let group = match item.status.as_str() {
+                    "downloading" => 1,
+                    "finished" => 2,
+                    _ => 3,
+                };
+                (self.filter == 0 || self.filter == group)
+                    && item.title.to_lowercase().contains(&query)
+            })
+            .peekable();
+        if visible.peek().is_none() {
+            downloads = downloads.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .items_center()
+                    .py_8()
+                    .text_color(rgb(MUTED))
+                    .child(
+                        svg()
+                            .path(PAW)
+                            .size(px(32.))
+                            .text_color(rgb(ACCENT))
+                            .with_animation(
+                                "empty-paw",
+                                Animation::new(Duration::from_millis(430)),
+                                |paw, frame| {
+                                    paw.relative()
+                                        .top(px(-0.55 * mascot_leap(frame)))
+                                        .opacity(0.35 + 0.65 * frame)
+                                },
+                            ),
+                    )
+                    .child(if self.history.is_empty() {
+                        "No downloads yet"
+                    } else {
+                        "No matching downloads"
+                    }),
+            );
+        }
+        for item in visible {
+            let status = match (&*item.status, &item.progress) {
+                ("downloading", Some(progress)) => progress.phase.clone(),
+                ("downloading", None) => "Starting…".into(),
+                ("finished", _) => "Completed".into(),
+                ("error", _) => "Download failed".into(),
+                ("cancelled", _) => "Cancelled".into(),
+                _ => "Interrupted".into(),
+            };
+            let id = item.id.clone();
+            let status_color = match item.status.as_str() {
+                "downloading" => ACCENT,
+                "finished" => 0x8edebe,
+                "error" => 0xffa9b9,
+                _ => MUTED,
+            };
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pt_3()
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .when_some(
+                            thumbnail::path(&item.thumbnail).filter(|path| path.is_file()),
+                            |row, path| row.child(img(path).w(px(96.)).h(px(54.)).rounded_md()),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(item.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(relative(0.45))
+                                .text_sm()
+                                .text_color(rgb(status_color))
+                                .child(status),
+                        ),
+                );
+            let folder = if item.output_dir.is_empty() {
+                dirs::download_dir()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "Downloads".into())
+            } else {
+                item.output_dir.clone()
+            };
+            row = row.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(folder)
+                    .when(!item.date.is_empty(), |details| {
+                        details.child(format!(" · {}", item.date))
+                    }),
+            );
+            if item.status == "downloading" {
+                let progress = item.progress.as_ref();
+                let fraction = progress.and_then(|progress| progress.percentage);
+                let stats = progress
+                    .map(transfer_stats)
+                    .filter(|stats| !stats.is_empty());
+                row = row
+                    .child(download_track(&id, fraction))
+                    .when_some(stats, |row, stats| {
+                        row.child(div().text_sm().text_color(rgb(MUTED)).child(stats))
+                    })
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new((ElementId::from("cancel"), id.clone()))
+                                .label("Cancel")
+                                .disabled(item.progress.is_none())
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    let manager = this.manager.clone();
+                                    let events = this.events.clone();
+                                    let id = id.clone();
+                                    this.runtime.spawn(async move {
+                                        if commands::cancel_download(id.clone(), &manager)
+                                            .await
+                                            .is_ok()
+                                        {
+                                            let _ = events.send(Event::Cancelled(id));
+                                        }
+                                    });
+                                })),
+                        ),
+                    );
+            } else {
+                let output = item.output_dir.clone();
+                row = row.child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new((ElementId::from("folder"), id.clone()))
+                                .label("Open folder")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(error) = commands::open_file_location(&output) {
+                                        this.status = error;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new((ElementId::from("remove"), id.clone()))
+                                .label("Remove")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.history.retain(|item| item.id != id);
+                                    this.persist();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            downloads = downloads.child(row);
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(SURFACE))
+                    .child(header),
+            )
+            .child(
+                div()
+                    .id("content")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(page.child(downloads)),
+            )
+    }
+}
+
+impl Render for MeowLoad {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
+            .child(
+                div()
+                    .w(px(60.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .border_r_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(SURFACE))
+                    .children(
+                        [
+                            ("Downloads", DOWNLOAD_ICON, false),
+                            ("Terminal", TERMINAL_ICON, true),
+                        ]
+                        .map(|(label, icon, terminal)| {
+                            let selected = self.show_terminal == terminal;
+                            Button::new(label)
+                                .tooltip(label)
+                                .when(selected, |button| button.primary())
+                                .child(
+                                    svg().path(icon).size(px(18.)).text_color(rgb(if selected {
+                                        0x271b37
+                                    } else {
+                                        TEXT
+                                    })),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_terminal = terminal;
+                                    if terminal {
+                                        this.terminal_scroll.scroll_to_bottom();
+                                    }
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .child(if self.show_terminal {
+                        self.terminal_view(cx).into_any_element()
+                    } else {
+                        self.downloads_view(cx).into_any_element()
+                    }),
+            )
+    }
+}
+
+fn main() {
+    Application::new()
+        .with_assets(MeowLoadAssets)
+        .run(|cx: &mut App| {
+            gpui_component::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            let theme = Theme::global_mut(cx);
+            theme.primary = rgb(ACCENT).into();
+            theme.primary_hover = rgb(0xddcaff).into();
+            theme.primary_active = rgb(0xb698ef).into();
+            theme.primary_foreground = rgb(0x271b37).into();
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(920.), px(680.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("MeowLoad".into()),
+                        ..Default::default()
+                    }),
+                    window_min_size: Some(size(px(620.), px(420.))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let view = cx.new(|cx| MeowLoad::new(window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            )
+            .expect("open MeowLoad window");
+            cx.activate(true);
+        });
+}

@@ -1,0 +1,22 @@
+name: Build MeowLoad for Windows
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'use cd')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build MeowLoad
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeowLoad-Windows
+          path: target/release/meowload.exe
+          if-no-files-found: error
