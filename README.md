@@ -16,7 +16,7 @@ You can also paste a direct HTTP or HTTPS link to an HLS (`.m3u8`) playlist. If 
 
 When you paste a website URL, **Inspect** also looks for M3U8 URLs in the page source if the normal extractor fails.
 
-For a JavaScript video player, select **Inspect in browser**, then press **Play** in the window that opens. MeowLoad detects HLS, DASH, MP4, WebM, and QuickTime responses and checks them with yt-dlp. The browser closes after capture. Streams that need session cookies or DRM may still fail.
+For a JavaScript video player, select **Inspect in browser**, then press **Play** in the window that opens. MeowLoad keeps the inspection tab and closes additional tabs and pop-ups. It detects HLS, DASH, MP4, WebM, and QuickTime responses and checks them with yt-dlp. The browser closes after capture. Streams that need session cookies or DRM may still fail.
 
 On Windows, the first browser inspection downloads a private Python runtime and [Camoufox with uBlock Origin](https://camoufox.com/python/installation/) into MeowLoad’s local app data. The browser download is about 1.3 GB. Later inspections reuse the downloaded browser.
 

@@ -47,6 +47,22 @@ def page_video_title(page):
     return f"{title} - Episode {number}" if number else title
 
 
+def open_inspection_page(browser):
+    context = browser.new_context(accept_downloads=False)
+    page = context.new_page()
+
+    def close_extra_page(extra_page):
+        try:
+            extra_page.close()
+        except Error:
+            # The site or the browser may have already closed it.
+            if not extra_page.is_closed() and not page.is_closed():
+                raise
+
+    context.on("page", close_extra_page)
+    return page
+
+
 def capture(url, proxy, engine):
     options = {"headless": False, "timeout": 8000}
     if proxy:
@@ -71,7 +87,7 @@ def capture(url, proxy, engine):
                 sys.exit("Could not launch Edge, Chrome, or Playwright Chromium.")
 
         try:
-            page = browser.new_page(accept_downloads=False)
+            page = open_inspection_page(browser)
             candidates = {}
             first_seen = None
 
@@ -136,9 +152,10 @@ def capture(url, proxy, engine):
                 browser.close()
 
 
-try:
-    with redirect_stdout(sys.stderr):
-        streams = capture(*sys.argv[1:])
-    print(json.dumps(streams))
-except (Error, ImportError) as error:
-    sys.exit(f"Browser inspection failed. {str(error).splitlines()[0]}")
+if __name__ == "__main__":
+    try:
+        with redirect_stdout(sys.stderr):
+            streams = capture(*sys.argv[1:])
+        print(json.dumps(streams))
+    except (Error, ImportError) as error:
+        sys.exit(f"Browser inspection failed. {str(error).splitlines()[0]}")
