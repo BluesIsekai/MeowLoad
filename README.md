@@ -14,7 +14,13 @@ On first launch, MeowLoad downloads yt-dlp and FFmpeg as needed. Paste a media U
 
 You can also paste a direct HTTP or HTTPS link to an HLS (`.m3u8`) playlist. If the playlist offers multiple resolutions, choose one under **Quality** after inspection. Select **MP4** to save the video as a single file.
 
-When you paste a website URL, **Inspect** also looks for M3U8 URLs in the page source if the normal extractor fails. If the URL only appears after scripts run in a browser, paste the direct playlist URL.
+When you paste a website URL, **Inspect** also looks for M3U8 URLs in the page source if the normal extractor fails.
+
+For a JavaScript video player, select **Inspect in browser**, then press **Play** in the window that opens. MeowLoad detects HLS, DASH, MP4, WebM, and QuickTime responses and checks them with yt-dlp. The browser closes after capture. Streams that need session cookies or DRM may still fail.
+
+On Windows, the first browser inspection downloads a private Python runtime and [Camoufox with uBlock Origin](https://camoufox.com/python/installation/) into MeowLoad’s local app data. The browser download is about 1.3 GB. Later inspections reuse the downloaded browser.
+
+On macOS and Linux, browser inspection uses [Playwright for Python](https://playwright.dev/python/docs/intro) with installed Chrome, Edge, or Playwright Chromium.
 
 To route inspection and downloads through Cloudflare, open WARP and enable **Local proxy** under **Preferences → Advanced → Configure Proxy**. Connect WARP in Local proxy mode, then enter the configured port in MeowLoad’s **Cloudflare WARP proxy port** field before selecting **Inspect**. Leave the field blank to use your normal network. If WARP is already connected in **Traffic and DNS** mode, MeowLoad uses the system’s WARP connection with the field blank. [Cloudflare WARP modes](https://developers.cloudflare.com/warp-client/warp-modes/)
 

@@ -2,7 +2,7 @@ use crate::bin_manager::{self, get_binaries_dir};
 use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::Url;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
@@ -130,11 +130,76 @@ pub async fn check_and_prepare_binaries(
     Ok(true)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
 pub struct MediaSource {
     pub url: String,
     pub referer: Option<String>,
+    user_agent: Option<String>,
+    title: Option<String>,
+    #[serde(skip)]
     pub proxy: Option<String>,
+}
+
+pub async fn inspect_with_browser(
+    url: String,
+    proxy: Option<String>,
+    activity: impl Fn(bool, String),
+    status: impl Fn(String),
+) -> Result<(MediaSource, Value), String> {
+    #[cfg(windows)]
+    let mut command = crate::browser_runtime::capture_command(&status).await?;
+    #[cfg(not(windows))]
+    let mut command = Command::new(
+        dirs::data_local_dir()
+            .map(|dir| dir.join("Meowload/browser/bin/python"))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| "python3".into()),
+    );
+    status("Opening browser. Press Play to detect the video.".into());
+    command.kill_on_drop(true).args([
+        "-I",
+        "-c",
+        include_str!("browser_capture.py"),
+        &url,
+        proxy.as_deref().unwrap_or_default(),
+        if cfg!(windows) {
+            "camoufox"
+        } else {
+            "chromium"
+        },
+    ]);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    let output = tokio::time::timeout(Duration::from_secs(130), command.output())
+        .await
+        .map_err(|_| "Browser inspection timed out. Try again and start playback promptly.")?
+        .map_err(|error| format!("Could not run Python for browser inspection. {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    let candidates: Vec<MediaSource> = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Could not read detected browser streams. {error}"))?;
+    if candidates.is_empty() {
+        return Err("No video stream detected. Try again and press Play in the browser.".into());
+    }
+
+    activity(
+        false,
+        "Browser detected media. Checking download formats…".into(),
+    );
+    for mut source in candidates {
+        source.proxy.clone_from(&proxy);
+        if let Ok(Ok(mut media)) =
+            tokio::time::timeout(Duration::from_secs(10), inspect_source(&source, &activity)).await
+        {
+            if let Some(title) = &source.title {
+                media["title"] = Value::String(title.clone());
+            }
+            return Ok((source, media));
+        }
+    }
+    Err("The browser detected media, but yt-dlp could not inspect any of the streams.".into())
 }
 
 pub async fn get_media_info(
@@ -145,6 +210,8 @@ pub async fn get_media_info(
     let source = MediaSource {
         url,
         referer: None,
+        user_agent: None,
+        title: None,
         proxy,
     };
     let original_error = match inspect_source(&source, &activity).await {
@@ -163,6 +230,8 @@ pub async fn get_media_info(
         let playlist = MediaSource {
             url: candidate.into(),
             referer: Some(page_url.clone().into()),
+            user_agent: None,
+            title: None,
             proxy: source.proxy.clone(),
         };
         if let Ok(Ok(media)) = tokio::time::timeout(
@@ -251,6 +320,9 @@ async fn inspect_source(
     if let Some(referer) = &source.referer {
         cmd.args(["--referer", referer]);
     }
+    if let Some(user_agent) = &source.user_agent {
+        cmd.args(["--user-agent", user_agent]);
+    }
     if let Some(proxy) = &source.proxy {
         cmd.args(["--proxy", proxy]);
     }
@@ -272,6 +344,49 @@ async fn inspect_source(
     let json_data: Value = serde_json::from_str(&stdout_str).map_err(|e| e.to_string())?;
 
     Ok(json_data)
+}
+
+fn output_stem(title: Option<&str>) -> String {
+    let Some(title) = title else {
+        return "%(title)s".into();
+    };
+    let mut stem = String::new();
+    for character in title.chars() {
+        if stem.len() + character.len_utf8() > 200 {
+            break;
+        }
+        let safe = match character {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other if other.is_control() => ' ',
+            other => other,
+        };
+        stem.push(safe);
+    }
+    let stem = stem.trim_matches([' ', '.']);
+    if stem.is_empty() {
+        return "%(title)s".into();
+    }
+    let device = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let stem = stem.replace('%', "%%");
+    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            device.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        })
+    {
+        format!("_{stem}")
+    } else {
+        stem
+    }
 }
 
 pub async fn start_download(
@@ -333,6 +448,7 @@ pub async fn start_download(
 
     let audio_formats = ["mp3", "m4a", "flac", "wav", "aac", "opus"];
     let is_audio_only = audio_formats.contains(&target_container.as_str());
+    let output_stem = output_stem(source.title.as_deref());
 
     let mut args = vec![
         "--ignore-config".into(),
@@ -346,7 +462,7 @@ pub async fn start_download(
         "-f".into(),
         selected_format,
         "-o".to_string(),
-        "%(title)s.%(ext)s".into(),
+        format!("{output_stem}.%(ext)s"),
     ];
 
     if let Some(sub_str) = sub_spec {
@@ -371,7 +487,7 @@ pub async fn start_download(
                 "--compat-options".into(),
                 "no-keep-subs".into(),
                 "-o".into(),
-                format!("subtitle:%(title)s.meowload-{id}.%(ext)s"),
+                format!("subtitle:{output_stem}.meowload-{id}.%(ext)s"),
             ]);
         }
     }
@@ -421,6 +537,9 @@ pub async fn start_download(
     args.push("--no-playlist".into());
     if let Some(referer) = source.referer {
         args.extend(["--referer".into(), referer]);
+    }
+    if let Some(user_agent) = source.user_agent {
+        args.extend(["--user-agent".into(), user_agent]);
     }
     if let Some(proxy) = source.proxy {
         args.extend(["--proxy".into(), proxy]);
@@ -585,16 +704,43 @@ pub async fn cancel_download(id: String, state: &DownloadManager) -> Result<bool
     }
 }
 
-fn output_path(path: &str) -> Result<std::path::PathBuf, String> {
-    let path = if path.trim().is_empty() {
+fn download_path(path: &str) -> Result<std::path::PathBuf, String> {
+    if path.trim().is_empty() {
         dirs::download_dir()
             .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
-            .ok_or("Could not locate the Downloads directory")?
+            .ok_or_else(|| "Could not locate the Downloads directory".into())
     } else {
-        std::path::PathBuf::from(path.trim())
-    };
+        Ok(std::path::PathBuf::from(path.trim()))
+    }
+}
+
+fn output_path(path: &str) -> Result<std::path::PathBuf, String> {
+    let path = download_path(path)?;
     std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
     Ok(path)
+}
+
+#[cfg(windows)]
+pub fn available_disk_space(path: &str) -> Option<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+
+    let path = std::path::absolute(download_path(path).ok()?).ok()?;
+    let directory = path.ancestors().find(|parent| parent.is_dir())?;
+    let path: Vec<_> = directory.as_os_str().encode_wide().chain([0]).collect();
+    let mut bytes = 0;
+    // The directory string is NUL-terminated and the optional output pointers are null.
+    let success = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut bytes, null_mut(), null_mut()) };
+    (success != 0).then_some(bytes)
 }
 
 pub fn open_file_location(path: &str) -> Result<(), String> {
@@ -603,7 +749,18 @@ pub fn open_file_location(path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_playlists, parse_progress};
+    use super::{extract_playlists, output_stem, parse_progress};
+
+    #[test]
+    fn browser_titles_are_literal_safe_output_templates() {
+        assert_eq!(output_stem(None), "%(title)s");
+        assert_eq!(
+            output_stem(Some("100% Fun: Episode 7")),
+            "100%% Fun_ Episode 7"
+        );
+        assert_eq!(output_stem(Some("../AUX\\file")), "_AUX_file");
+        assert_eq!(output_stem(Some("CON.extra")), "_CON.extra");
+    }
     use reqwest::Url;
 
     #[test]

@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod bin_manager;
+#[cfg(windows)]
+mod browser_runtime;
 mod commands;
 mod thumbnail;
 
@@ -27,12 +29,16 @@ const CONTAINERS: &[&str] = &[
 ];
 const AUDIO_QUALITIES: &[&str] = &["0", "128K", "192K", "256K", "320K"];
 const SUBTITLE_MODES: &[&str] = &["Off", "Embed", "SRT file"];
-const BACKGROUND: u32 = 0x14121e;
-const SURFACE: u32 = 0x201c2d;
-const BORDER: u32 = 0x3b334c;
-const TEXT: u32 = 0xf5f2ff;
-const MUTED: u32 = 0xb3aec7;
-const ACCENT: u32 = 0xcbb4ff;
+const BACKGROUND: u32 = 0x10121a;
+const RAIL: u32 = 0x0b0d14;
+const SURFACE: u32 = 0x171a25;
+const BORDER: u32 = 0x2a2e40;
+const TEXT: u32 = 0xf1f0f8;
+const MUTED: u32 = 0xa6abc0;
+const ACCENT: u32 = 0xcabeff;
+const VIOLET: u32 = 0x7859ed;
+const CYAN: u32 = 0x53cee5;
+const MINT: u32 = 0x85e1c2;
 const PEACH: u32 = 0xffbfbe;
 const MASCOT: &str = "mascot.svg";
 const PAW: &str = "paw.svg";
@@ -142,8 +148,8 @@ fn download_track(id: &str, percent: Option<f32>) -> impl IntoElement {
         .overflow_hidden()
         .bg(linear_gradient(
             90.,
-            linear_color_stop(rgb(0x9271ef), 0.),
-            linear_color_stop(rgb(ACCENT), 1.),
+            linear_color_stop(rgb(VIOLET), 0.),
+            linear_color_stop(rgb(CYAN), 1.),
         ));
     div()
         .id((ElementId::from("download-track"), id.to_owned()))
@@ -152,7 +158,7 @@ fn download_track(id: &str, percent: Option<f32>) -> impl IntoElement {
         .relative()
         .rounded_full()
         .overflow_hidden()
-        .bg(rgb(BORDER))
+        .bg(rgb(RAIL))
         .child(if let Some(fraction) = fraction {
             fill.w(relative(fraction))
                 .relative()
@@ -206,9 +212,12 @@ enum Event {
     SetupProgress(bin_manager::DownloadProgress),
     Setup(Result<bool, String>),
     Inspected(Result<(commands::MediaSource, Value), String>),
+    BrowserStatus(String),
     Progress(commands::DownloadProgressPayload),
     Failed(String, String),
     Cancelled(String),
+    #[cfg(windows)]
+    DiskSpace(u64, Option<u64>),
 }
 
 struct MeowLoad {
@@ -235,6 +244,12 @@ struct MeowLoad {
     filter: usize,
     history: Vec<Download>,
     history_path: Option<PathBuf>,
+    #[cfg(windows)]
+    disk_check: u64,
+    #[cfg(windows)]
+    disk_space: Option<u64>,
+    #[cfg(windows)]
+    disk_folder: String,
 }
 
 impl MeowLoad {
@@ -272,7 +287,7 @@ impl MeowLoad {
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a media or M3U8 URL"));
         cx.subscribe(&url, |view, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && view.ready && !view.busy {
-                view.inspect(cx);
+                view.inspect(cx, false);
                 cx.notify();
             }
         })
@@ -281,6 +296,15 @@ impl MeowLoad {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search downloads"));
         cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        let folder = cx.new(|cx| InputState::new(window, cx).placeholder("Downloads (default)"));
+        #[cfg(windows)]
+        cx.subscribe(&folder, |view, folder, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Blur) {
+                view.disk_folder = folder.read(cx).value().trim().to_owned();
+                view.refresh_disk_space();
+            }
+        })
+        .detach();
         let mut view = Self {
             show_terminal: false,
             terminal_output: VecDeque::new(),
@@ -292,7 +316,7 @@ impl MeowLoad {
             manager: Arc::new(commands::DownloadManager::new()),
             url,
             warp_port: cx.new(|cx| InputState::new(window, cx).placeholder("Optional, e.g. 40000")),
-            folder: cx.new(|cx| InputState::new(window, cx).placeholder("Downloads (default)")),
+            folder,
             language: cx.new(|cx| InputState::new(window, cx).placeholder("en")),
             status: String::new(),
             ready: false,
@@ -305,9 +329,31 @@ impl MeowLoad {
             subtitles: 0,
             history,
             history_path,
+            #[cfg(windows)]
+            disk_check: 0,
+            #[cfg(windows)]
+            disk_space: None,
+            #[cfg(windows)]
+            disk_folder: String::new(),
         };
+        #[cfg(windows)]
+        view.refresh_disk_space();
         view.setup();
         view
+    }
+
+    #[cfg(windows)]
+    fn refresh_disk_space(&mut self) {
+        self.disk_check += 1;
+        let request = self.disk_check;
+        let folder = self.disk_folder.clone();
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            let _ = events.send(Event::DiskSpace(
+                request,
+                commands::available_disk_space(&folder),
+            ));
+        });
     }
 
     fn append_terminal(&mut self, color: u32, output: &str) {
@@ -372,7 +418,7 @@ impl MeowLoad {
                     .rounded_lg()
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .bg(rgb(0x100e18))
+                    .bg(rgb(RAIL))
                     .p_3()
                     .font_family(if cfg!(windows) {
                         "Consolas"
@@ -467,7 +513,7 @@ impl MeowLoad {
         });
     }
 
-    fn inspect(&mut self, cx: &App) {
+    fn inspect(&mut self, cx: &App, use_browser: bool) {
         let url = self.url.read(cx).value().trim().to_owned();
         if !url.starts_with("https://") && !url.starts_with("http://") {
             self.status = "Enter an HTTP or HTTPS media URL.".into();
@@ -487,14 +533,26 @@ impl MeowLoad {
         };
         self.busy = true;
         self.media = None;
-        self.status = "Inspecting media…".into();
-        self.append_terminal(ACCENT, "[yt-dlp] Inspecting media…");
+        self.status = if use_browser {
+            "Opening browser. Press Play to detect the video."
+        } else {
+            "Inspecting media…"
+        }
+        .into();
+        self.append_terminal(ACCENT, &self.status.clone());
         let events = self.events.clone();
         self.runtime.spawn(async move {
-            let result = commands::get_media_info(url, proxy, |error, line| {
+            let activity = |error, line| {
                 let _ = events.send(Event::Activity(error, line));
-            })
-            .await;
+            };
+            let result = if use_browser {
+                commands::inspect_with_browser(url, proxy, activity, |message| {
+                    let _ = events.send(Event::BrowserStatus(message));
+                })
+                .await
+            } else {
+                commands::get_media_info(url, proxy, activity).await
+            };
             let _ = events.send(Event::Inspected(result));
         });
     }
@@ -597,6 +655,13 @@ impl MeowLoad {
 
     fn handle(&mut self, event: Event) {
         match event {
+            #[cfg(windows)]
+            Event::DiskSpace(request, bytes) => {
+                if request == self.disk_check {
+                    self.disk_space = bytes;
+                }
+            }
+            Event::BrowserStatus(message) => self.status = message,
             Event::Activity(is_error, message) => {
                 self.append_terminal(if is_error { PEACH } else { TEXT }, &message);
             }
@@ -683,6 +748,8 @@ impl MeowLoad {
                         };
                         self.append_terminal(if success { ACCENT } else { PEACH }, &message);
                         self.persist();
+                        #[cfg(windows)]
+                        self.refresh_disk_space();
                     }
                 }
             }
@@ -743,9 +810,9 @@ impl MeowLoad {
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_xl()
+                .gap_4()
+                .p_5()
+                .rounded_2xl()
                 .border_1()
                 .border_color(rgb(BORDER))
                 .bg(rgb(SURFACE))
@@ -769,7 +836,7 @@ impl MeowLoad {
             .max_w(px(1040.))
             .mx_auto()
             .px_6()
-            .py_2()
+            .py_3()
             .child(
                 div()
                     .flex()
@@ -782,7 +849,11 @@ impl MeowLoad {
                             .size(px(48.))
                             .flex_shrink_0()
                             .rounded_full()
-                            .bg(rgb(0x332440))
+                            .bg(linear_gradient(
+                                135.,
+                                linear_color_stop(rgb(0x3b2b68), 0.),
+                                linear_color_stop(rgb(0x201b38), 1.),
+                            ))
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                 if *hovered {
                                     this.mascot_leaps += 1;
@@ -795,7 +866,7 @@ impl MeowLoad {
                                     .absolute()
                                     .left(px(5.))
                                     .size(px(38.))
-                                    .text_color(rgb(PEACH))
+                                    .text_color(rgb(ACCENT))
                                     .with_animation(
                                         ("mascot-leap", self.mascot_leaps),
                                         Animation::new(Duration::from_millis(560)),
@@ -804,21 +875,12 @@ impl MeowLoad {
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("MeowLoad"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child("Video and audio downloader"),
-                            ),
+                        div().flex().flex_col().child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::BOLD)
+                                .child("MeowLoad"),
+                        ),
                     ),
             )
             .child(
@@ -848,18 +910,25 @@ impl MeowLoad {
             .p_6()
             .child(
                 panel()
+                    .border_color(rgb(0x373258))
+                    .bg(linear_gradient(
+                        115.,
+                        linear_color_stop(rgb(0x211b36), 0.),
+                        linear_color_stop(rgb(0x13242c), 1.),
+                    ))
                     .child(
                         div()
-                            .text_lg()
+                            .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Add a download"),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_end()
                             .gap_3()
-                            .child(field("Media URL", &self.url))
+                            .child(field("Media URL", &self.url).min_w(px(205.)))
                             .child(
                                 Button::new("inspect")
                                     .primary()
@@ -870,12 +939,26 @@ impl MeowLoad {
                                     })
                                     .disabled(!self.ready || self.busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.inspect(cx);
+                                        this.inspect(cx, false);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("inspect-browser")
+                                    .label("Inspect in browser")
+                                    .disabled(!self.ready || self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inspect(cx, true);
                                         cx.notify();
                                     })),
                             ),
                     )
-                    .child(field("Cloudflare WARP proxy port", &self.warp_port)),
+                    .child(
+                        div()
+                            .w(px(218.))
+                            .max_w_full()
+                            .child(field("Cloudflare WARP proxy port", &self.warp_port)),
+                    ),
             );
 
         if !self.status.is_empty() {
@@ -1004,18 +1087,44 @@ impl MeowLoad {
             );
         }
 
-        let mut downloads = panel().child(
+        let mut downloads = div().flex().flex_col().gap_3().child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .flex_wrap()
+                .gap_3()
                 .child(
                     div()
                         .flex_1()
-                        .text_lg()
+                        .text_xl()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Downloads"),
                 )
+                .children({
+                    #[cfg(windows)]
+                    let space = self.disk_space;
+                    #[cfg(not(windows))]
+                    let space: Option<u64> = None;
+                    space.map(|bytes| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(SURFACE))
+                            .px_3()
+                            .py_1()
+                            .text_sm()
+                            .child(
+                                div()
+                                    .text_color(rgb(MINT))
+                                    .child(format_bytes(bytes as f64)),
+                            )
+                            .child(div().text_color(rgb(MUTED)).child("free"))
+                    })
+                })
                 .child(
                     Button::new("import")
                         .label("Import history")
@@ -1039,7 +1148,7 @@ impl MeowLoad {
             .count();
         let filters = [
             "All".to_owned(),
-            format!("Queue ({active_count})"),
+            format!("Active ({active_count})"),
             "Completed".to_owned(),
             "Issues".to_owned(),
         ];
@@ -1049,6 +1158,11 @@ impl MeowLoad {
                 .flex_wrap()
                 .gap_2()
                 .items_center()
+                .p_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(RAIL))
                 .children(filters.into_iter().enumerate().map(|(index, label)| {
                     Button::new(("history-filter", index))
                         .label(label)
@@ -1087,12 +1201,9 @@ impl MeowLoad {
             .peekable();
         if visible.peek().is_none() {
             downloads = downloads.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                panel()
                     .items_center()
-                    .py_8()
+                    .py_10()
                     .text_color(rgb(MUTED))
                     .child(
                         svg()
@@ -1127,42 +1238,74 @@ impl MeowLoad {
             };
             let id = item.id.clone();
             let status_color = match item.status.as_str() {
-                "downloading" => ACCENT,
-                "finished" => 0x8edebe,
+                "downloading" => CYAN,
+                "finished" => MINT,
                 "error" => 0xffa9b9,
                 _ => MUTED,
             };
-            let mut row = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .pt_3()
-                .border_t_1()
-                .border_color(rgb(BORDER))
+            let mut row = panel()
+                .gap_3()
+                .when(item.status == "downloading", |card| {
+                    card.border_color(rgb(0x474077)).bg(rgb(0x1b1c30))
+                })
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap_3()
-                        .when_some(
-                            thumbnail::path(&item.thumbnail).filter(|path| path.is_file()),
-                            |row, path| row.child(img(path).w(px(96.)).h(px(54.)).rounded_md()),
+                        .child(
+                            if let Some(path) =
+                                thumbnail::path(&item.thumbnail).filter(|path| path.is_file())
+                            {
+                                img(path)
+                                    .w(px(112.))
+                                    .h(px(63.))
+                                    .flex_shrink_0()
+                                    .rounded_lg()
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size(px(48.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_lg()
+                                    .bg(rgb(0x28223f))
+                                    .child(
+                                        svg()
+                                            .path(DOWNLOAD_ICON)
+                                            .size(px(20.))
+                                            .text_color(rgb(ACCENT)),
+                                    )
+                                    .into_any_element()
+                            },
                         )
                         .child(
                             div()
                                 .min_w(px(0.))
                                 .flex_1()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(item.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(relative(0.45))
-                                .text_sm()
-                                .text_color(rgb(status_color))
-                                .child(status),
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .rounded_full()
+                                        .bg(rgb(RAIL))
+                                        .px_2()
+                                        .py_0p5()
+                                        .text_xs()
+                                        .text_color(rgb(status_color))
+                                        .child(status),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(item.title.clone()),
+                                ),
                         ),
                 );
             let folder = if item.output_dir.is_empty() {
@@ -1253,7 +1396,7 @@ impl MeowLoad {
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(rgb(BORDER))
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(RAIL))
                     .child(header),
             )
             .child(
@@ -1284,7 +1427,7 @@ impl Render for MeowLoad {
                     .p_3()
                     .border_r_1()
                     .border_color(rgb(BORDER))
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(RAIL))
                     .children(
                         [
                             ("Downloads", DOWNLOAD_ICON, false),
@@ -1297,9 +1440,9 @@ impl Render for MeowLoad {
                                 .when(selected, |button| button.primary())
                                 .child(
                                     svg().path(icon).size(px(18.)).text_color(rgb(if selected {
-                                        0x271b37
-                                    } else {
                                         TEXT
+                                    } else {
+                                        MUTED
                                     })),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1333,10 +1476,22 @@ fn main() {
             gpui_component::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             let theme = Theme::global_mut(cx);
-            theme.primary = rgb(ACCENT).into();
-            theme.primary_hover = rgb(0xddcaff).into();
-            theme.primary_active = rgb(0xb698ef).into();
-            theme.primary_foreground = rgb(0x271b37).into();
+            theme.background = rgb(BACKGROUND).into();
+            theme.foreground = rgb(TEXT).into();
+            theme.border = rgb(BORDER).into();
+            theme.input = rgb(0x363950).into();
+            theme.ring = rgb(ACCENT).into();
+            theme.muted_foreground = rgb(MUTED).into();
+            theme.primary = rgb(VIOLET).into();
+            theme.primary_hover = rgb(0x886cf7).into();
+            theme.primary_active = rgb(0x694bd6).into();
+            theme.primary_foreground = rgb(0xffffff).into();
+            theme.secondary = rgb(0x24283a).into();
+            theme.secondary_hover = rgb(0x30364c).into();
+            theme.secondary_active = rgb(0x343b54).into();
+            theme.secondary_foreground = rgb(TEXT).into();
+            theme.radius = px(9.);
+            theme.radius_lg = px(16.);
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();
