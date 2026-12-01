@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -204,8 +204,109 @@ struct Download {
     thumbnail: String,
     output_dir: String,
     status: String,
+    #[serde(default)]
+    file_path: Option<PathBuf>,
+    #[serde(default)]
+    plan: Option<DownloadPlan>,
     #[serde(skip)]
     progress: Option<commands::DownloadProgressPayload>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct DownloadPlan {
+    url: String,
+    browser: bool,
+    format: String,
+    container: String,
+    batch: bool,
+}
+
+fn is_media_url(value: &str) -> bool {
+    reqwest::Url::parse(value)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+}
+
+fn batch_links(text: &str) -> Result<Vec<String>, String> {
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let url = line.trim();
+        if url.is_empty() {
+            continue;
+        }
+        if !is_media_url(url) {
+            return Err(format!(
+                "Line {} needs a valid HTTP or HTTPS URL.",
+                index + 1
+            ));
+        }
+        if seen.insert(url) {
+            links.push(url.to_owned());
+        }
+    }
+    if links.is_empty() {
+        Err("Paste at least one video URL.".into())
+    } else {
+        Ok(links)
+    }
+}
+
+fn queued_download(
+    title: String,
+    thumbnail: String,
+    output_dir: String,
+    plan: DownloadPlan,
+) -> Download {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    Download {
+        id: format!("{now:x}-{sequence:x}"),
+        title,
+        thumbnail,
+        output_dir,
+        date: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        status: "queued".into(),
+        file_path: None,
+        plan: Some(plan),
+        progress: None,
+    }
+}
+
+fn can_retry(item: &Download) -> bool {
+    item.plan.is_some() && matches!(item.status.as_str(), "error" | "interrupted" | "cancelled")
+}
+
+fn is_active(item: &Download) -> bool {
+    matches!(item.status.as_str(), "queued" | "downloading")
+}
+
+fn stream_label(index: usize, source: &commands::MediaSource, media: &Value) -> String {
+    let address = reqwest::Url::parse(&source.url).ok();
+    let host = address
+        .as_ref()
+        .and_then(reqwest::Url::host_str)
+        .unwrap_or("Unknown host");
+    let file: String = address
+        .as_ref()
+        .and_then(|url| url.path_segments()?.next_back())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("stream")
+        .chars()
+        .take(28)
+        .collect();
+    let quality = media["formats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|format| format["height"].as_u64())
+        .max()
+        .map_or(String::new(), |height| format!(" · {height}p"));
+    format!("{} · {host}/{file}{quality}", index + 1)
 }
 
 enum Event {
@@ -213,7 +314,8 @@ enum Event {
     PreviewReady,
     SetupProgress(bin_manager::DownloadProgress),
     Setup(Result<bool, String>),
-    Inspected(Result<(commands::MediaSource, Value), String>),
+    Inspected(Result<Vec<commands::InspectedMedia>, String>),
+    Resolved(String, String, String),
     BrowserStatus(String),
     Progress(commands::DownloadProgressPayload),
     Failed(String, String),
@@ -229,11 +331,22 @@ enum Page {
     Settings,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
     download_folder: String,
     warp_port: Option<std::num::NonZeroU16>,
+    parallel_downloads: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            download_folder: String::new(),
+            warp_port: None,
+            parallel_downloads: 2,
+        }
+    }
 }
 
 impl Settings {
@@ -257,10 +370,14 @@ struct MeowLoad {
     page: Page,
     terminal_output: VecDeque<(u32, String)>,
     terminal_scroll: ScrollHandle,
+    downloads_scroll: ScrollHandle,
     runtime: Runtime,
     events: mpsc::UnboundedSender<Event>,
     manager: Arc<commands::DownloadManager>,
     url: Entity<InputState>,
+    batch_urls: Entity<InputState>,
+    show_batch: bool,
+    parallel_downloads: Entity<InputState>,
     warp_port: Entity<InputState>,
     default_folder: Entity<InputState>,
     folder: Entity<InputState>,
@@ -271,7 +388,12 @@ struct MeowLoad {
     ready: bool,
     busy: bool,
     mascot_leaps: usize,
-    media: Option<(commands::MediaSource, Value)>,
+    streams: Vec<commands::InspectedMedia>,
+    selected_stream: usize,
+    inspection_url: String,
+    inspection_browser: bool,
+    retry_id: Option<String>,
+    queued_sources: HashMap<String, (commands::MediaSource, bool)>,
     heights: Vec<u64>,
     container: usize,
     quality: usize,
@@ -315,7 +437,9 @@ impl MeowLoad {
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
         for item in &mut history {
-            if item.status == "downloading" {
+            if item.status == "downloading"
+                || (item.status == "queued" && item.plan.as_ref().is_none_or(|plan| plan.browser))
+            {
                 item.status = "interrupted".into();
             }
         }
@@ -350,12 +474,24 @@ impl MeowLoad {
             page: Page::Downloads,
             terminal_output: VecDeque::new(),
             terminal_scroll: ScrollHandle::new(),
+            downloads_scroll: ScrollHandle::new(),
             search,
             filter: 0,
             runtime: Runtime::new().expect("start media runtime"),
             events,
             manager: Arc::new(commands::DownloadManager::new()),
             url,
+            batch_urls: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .multi_line(true)
+                    .rows(4)
+                    .placeholder("Paste one video URL per line")
+            }),
+            show_batch: false,
+            parallel_downloads: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(settings.parallel_downloads.clamp(1, 8).to_string())
+            }),
             warp_port: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Optional, e.g. 40000")
@@ -381,7 +517,12 @@ impl MeowLoad {
             ready: false,
             busy: false,
             mascot_leaps: 0,
-            media: None,
+            streams: Vec::new(),
+            selected_stream: 0,
+            inspection_url: String::new(),
+            inspection_browser: false,
+            retry_id: None,
+            queued_sources: HashMap::new(),
             heights: Vec::new(),
             container: 0,
             quality: 0,
@@ -422,6 +563,14 @@ impl MeowLoad {
         let settings = Settings {
             download_folder: self.default_folder.read(cx).value().trim().to_owned(),
             warp_port,
+            parallel_downloads: match self.parallel_downloads.read(cx).value().trim().parse() {
+                Ok(value @ 1..=8) => value,
+                _ => {
+                    self.settings_notice =
+                        "Enter a simultaneous download limit from 1 to 8.".into();
+                    return;
+                }
+            },
         };
         let result = bin_manager::data_dir()
             .and_then(|dir| settings.save(&dir).map_err(|error| error.to_string()));
@@ -429,6 +578,7 @@ impl MeowLoad {
             Ok(()) => {
                 self.settings = settings;
                 self.settings_notice = "Settings saved.".into();
+                self.pump_queue();
                 #[cfg(windows)]
                 {
                     self.disk_folder = self
@@ -577,7 +727,7 @@ impl MeowLoad {
                             if !ids.insert(item.id.clone()) {
                                 continue;
                             }
-                            if item.status == "downloading" {
+                            if is_active(&item) {
                                 item.status = "interrupted".into();
                             }
                             view.history.push(item);
@@ -661,6 +811,9 @@ impl MeowLoad {
                 .child(section("Cloudflare WARP proxy port")
                     .child(div().w(px(220.)).child(Input::new(&self.warp_port)))
                     .child(hint("Enter the port from WARP’s Local proxy mode. Leave blank to use the system connection.")))
+                .child(section("Simultaneous downloads")
+                    .child(div().w(px(120.)).child(Input::new(&self.parallel_downloads)))
+                    .child(hint("Set the number of downloads that can run at once, from 1 to 8.")))
                 .child(div().flex().items_center().gap_3()
                     .child(Button::new("save-settings").label("Save settings").primary()
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -676,9 +829,9 @@ impl MeowLoad {
                         .child(Button::new("import").label("Import history")
                             .on_click(cx.listener(|view, _, _, cx| view.import_history(cx))))
                         .child(Button::new("clear").label("Clear history")
-                            .disabled(self.history.iter().all(|item| item.status == "downloading"))
+                            .disabled(self.history.iter().all(is_active))
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.history.retain(|item| item.status == "downloading");
+                                view.history.retain(is_active);
                                 view.persist();
                                 view.settings_notice = "Inactive history entries cleared.".into();
                                 cx.notify();
@@ -703,17 +856,29 @@ impl MeowLoad {
 
     fn inspect(&mut self, cx: &App, use_browser: bool) {
         let url = self.url.read(cx).value().trim().to_owned();
-        if !url.starts_with("https://") && !url.starts_with("http://") {
+        if !is_media_url(&url) {
             self.status = "Enter an HTTP or HTTPS media URL.".into();
             self.append_terminal(PEACH, "Enter an HTTP or HTTPS media URL.");
             return;
         }
-        let proxy = self
-            .settings
+        self.begin_inspection(url, use_browser, None);
+    }
+
+    fn proxy(&self) -> Option<String> {
+        self.settings
             .warp_port
-            .map(|port| format!("http://127.0.0.1:{port}"));
+            .map(|port| format!("http://127.0.0.1:{port}"))
+    }
+
+    fn begin_inspection(&mut self, url: String, use_browser: bool, retry_id: Option<String>) {
+        let proxy = self.proxy();
         self.busy = true;
-        self.media = None;
+        self.streams.clear();
+        self.selected_stream = 0;
+        self.inspection_url.clone_from(&url);
+        self.inspection_browser = use_browser;
+        self.retry_id = retry_id;
+        self.downloads_scroll.set_offset(point(px(0.), px(0.)));
         self.status = if use_browser {
             "Opening browser. Press Play to detect the video."
         } else {
@@ -732,31 +897,33 @@ impl MeowLoad {
                 })
                 .await
             } else {
-                commands::get_media_info(url, proxy, activity).await
+                commands::get_media_info(url, proxy, activity)
+                    .await
+                    .map(|media| vec![media])
             };
             let _ = events.send(Event::Inspected(result));
         });
     }
 
     fn download(&mut self, cx: &App) {
-        let Some((source, media)) = &self.media else {
+        let Some((source, media)) = self.streams.get(self.selected_stream) else {
             return;
         };
-        let source = source.clone();
-        let has_hls_formats = media["formats"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|format| matches!(format["protocol"].as_str(), Some("m3u8" | "m3u8_native")));
+        let resolved = (source.clone(), commands::has_hls_formats(media));
+        if let Some(id) = self.retry_id.take() {
+            self.streams.clear();
+            self.queue_retry(&id, Some(resolved));
+            return;
+        }
         let title = media["title"].as_str().unwrap_or(&source.url).to_owned();
-        let id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .to_string();
-        let output_dir = self
-            .download_folder(self.folder.read(cx).value().trim())
-            .to_owned();
+        let thumbnail = media["thumbnail"].as_str().unwrap_or_default().to_owned();
+        let output_dir = match self.resolve_destination(self.folder.read(cx).value().trim()) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
         let container = CONTAINERS[self.container].to_owned();
         let mut format = if self.container >= 3 {
             format!("bestaudio/best:{}", AUDIO_QUALITIES[self.quality])
@@ -776,24 +943,173 @@ impl MeowLoad {
             let mode = if self.subtitles == 1 { "embed" } else { "file" };
             format.push_str(&format!("|sub:{mode}:{language}"));
         }
-        let thumbnail = media["thumbnail"].as_str().unwrap_or_default().to_owned();
-        self.append_terminal(ACCENT, &format!("[yt-dlp] Starting download: {title}"));
-        self.history.insert(
-            0,
-            Download {
-                id: id.clone(),
-                title,
-                date: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-                thumbnail,
-                output_dir: output_dir.clone(),
-                status: "downloading".into(),
-                progress: None,
-            },
-        );
+        let plan = DownloadPlan {
+            url: self.inspection_url.clone(),
+            browser: self.inspection_browser,
+            format,
+            container,
+            batch: false,
+        };
+        let item = queued_download(title, thumbnail, output_dir, plan);
+        self.queued_sources.insert(item.id.clone(), resolved);
+        self.history.insert(0, item);
+        self.pump_queue();
+    }
+
+    fn resolve_destination(&self, folder: &str) -> Result<String, String> {
+        let path = commands::download_path(self.download_folder(folder))?;
+        std::path::absolute(path)
+            .map(|path| path.to_string_lossy().into_owned())
+            .map_err(|error| error.to_string())
+    }
+
+    fn download_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.batch_urls.read(cx).value();
+        let links = match batch_links(text.as_str()) {
+            Ok(links) => links,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let output_dir = match self.resolve_destination("") {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        self.status = format!("Queued {} downloads.", links.len());
+        for url in links {
+            let plan = DownloadPlan {
+                url: url.clone(),
+                browser: false,
+                format: "best".into(),
+                container: "mp4".into(),
+                batch: true,
+            };
+            self.history.insert(
+                0,
+                queued_download(url, String::new(), output_dir.clone(), plan),
+            );
+        }
+        self.batch_urls
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.show_batch = false;
+        self.filter = 0;
+        self.pump_queue();
+    }
+
+    fn retry(&mut self, id: &str) {
+        let Some(plan) = self
+            .history
+            .iter()
+            .find(|item| item.id == id && can_retry(item))
+            .and_then(|item| item.plan.clone())
+        else {
+            return;
+        };
+        if !is_media_url(&plan.url) {
+            self.status = "This history entry has no valid source URL.".into();
+            return;
+        }
+        if plan.browser {
+            if !self.busy {
+                self.begin_inspection(plan.url, true, Some(id.to_owned()));
+            }
+        } else {
+            self.queue_retry(id, None);
+        }
+    }
+
+    fn queue_retry(&mut self, id: &str, resolved: Option<(commands::MediaSource, bool)>) {
+        let Some(item) = self
+            .history
+            .iter_mut()
+            .find(|item| item.id == id && can_retry(item))
+        else {
+            return;
+        };
+        item.status = "queued".into();
+        item.progress = None;
+        item.file_path = None;
+        if let Some(resolved) = resolved {
+            self.queued_sources.insert(id.to_owned(), resolved);
+        }
+        self.pump_queue();
+    }
+
+    fn pump_queue(&mut self) {
+        let running = self
+            .history
+            .iter()
+            .filter(|item| item.status == "downloading")
+            .count();
+        let slots = self
+            .settings
+            .parallel_downloads
+            .clamp(1, 8)
+            .saturating_sub(running);
+        let jobs: Vec<_> = self
+            .history
+            .iter_mut()
+            .rev()
+            .filter(|item| item.status == "queued")
+            .filter_map(|item| item.plan.clone().map(|plan| (item, plan)))
+            .take(if self.ready { slots } else { 0 })
+            .map(|(item, plan)| {
+                item.status = "downloading".into();
+                (
+                    item.id.clone(),
+                    plan,
+                    item.output_dir.clone(),
+                    item.title.clone(),
+                )
+            })
+            .collect();
         self.persist();
+        for (id, plan, output_dir, title) in jobs {
+            let resolved = self.queued_sources.remove(&id);
+            self.append_terminal(ACCENT, &format!("[yt-dlp] Starting download: {title}"));
+            self.launch_download(id, plan, output_dir, resolved);
+        }
+    }
+
+    fn launch_download(
+        &self,
+        id: String,
+        plan: DownloadPlan,
+        output_dir: String,
+        resolved: Option<(commands::MediaSource, bool)>,
+    ) {
         let events = self.events.clone();
         let manager = self.manager.clone();
+        let proxy = self.proxy();
         self.runtime.spawn(async move {
+            let (source, has_hls_formats) = if let Some(resolved) = resolved {
+                resolved
+            } else {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(45),
+                    commands::get_media_info(plan.url.clone(), proxy, |error, line| {
+                        let _ = events.send(Event::Activity(error, line));
+                    }),
+                )
+                .await
+                .unwrap_or_else(|_| Err("Media inspection timed out.".into()));
+                match result {
+                    Ok((source, media)) => {
+                        let title = media["title"].as_str().unwrap_or(&plan.url).to_owned();
+                        let thumbnail = media["thumbnail"].as_str().unwrap_or_default().to_owned();
+                        let _ = events.send(Event::Resolved(id.clone(), title, thumbnail));
+                        (source, commands::has_hls_formats(&media))
+                    }
+                    Err(error) => {
+                        let _ = events.send(Event::Failed(id, error));
+                        return;
+                    }
+                }
+            };
             let progress = events.clone();
             let activity = events.clone();
             if let Err(error) = commands::start_download(
@@ -805,10 +1121,11 @@ impl MeowLoad {
                 },
                 id.clone(),
                 source,
-                format,
+                plan.format,
                 output_dir,
-                container,
+                plan.container,
                 has_hls_formats,
+                plan.batch,
                 &manager,
             )
             .await
@@ -816,6 +1133,22 @@ impl MeowLoad {
                 let _ = events.send(Event::Failed(id, error));
             }
         });
+    }
+
+    fn open_download(&mut self, path: &std::path::Path) {
+        let media = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                CONTAINERS
+                    .iter()
+                    .any(|format| format.eq_ignore_ascii_case(extension))
+            });
+        if !media || !path.is_absolute() || !path.is_file() {
+            self.status = "The downloaded media file could not be found. Check its folder.".into();
+        } else if let Err(error) = open::that_detached(path) {
+            self.status = format!("Could not open the downloaded file. {error}");
+        }
     }
 
     fn persist(&mut self) {
@@ -833,6 +1166,35 @@ impl MeowLoad {
         if let Err(error) = result {
             self.status = format!("Could not save download history. {error}");
             self.append_terminal(PEACH, &self.status.clone());
+        }
+    }
+
+    fn select_stream(&mut self, index: usize) {
+        let Some((_, media)) = self.streams.get(index) else {
+            return;
+        };
+        self.selected_stream = index;
+        self.heights = media["formats"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|format| {
+                format["vcodec"]
+                    .as_str()
+                    .is_some_and(|codec| codec != "none")
+            })
+            .filter_map(|format| format["height"].as_u64())
+            .collect();
+        self.heights.sort_unstable_by(|a, b| b.cmp(a));
+        self.heights.dedup();
+        self.quality = 0;
+        if let Some(source) = media["thumbnail"].as_str().map(str::to_owned) {
+            let events = self.events.clone();
+            self.runtime.spawn(async move {
+                if thumbnail::cache(&source).await.is_some() {
+                    let _ = events.send(Event::PreviewReady);
+                }
+            });
         }
     }
 
@@ -867,6 +1229,9 @@ impl MeowLoad {
                 self.status = result.err().unwrap_or_default();
                 if self.ready {
                     self.append_terminal(ACCENT, "yt-dlp and FFmpeg are ready.");
+                    if self.history.iter().any(|item| item.status == "queued") {
+                        self.pump_queue();
+                    }
                 } else {
                     self.append_terminal(PEACH, &self.status.clone());
                 }
@@ -874,37 +1239,32 @@ impl MeowLoad {
             Event::Inspected(result) => {
                 self.busy = false;
                 match result {
-                    Ok((source, media)) => {
+                    Ok(streams) => {
                         self.append_terminal(ACCENT, "[yt-dlp] Media inspection complete.");
-                        self.heights = media["formats"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|format| {
-                                format["vcodec"]
-                                    .as_str()
-                                    .is_some_and(|codec| codec != "none")
-                            })
-                            .filter_map(|format| format["height"].as_u64())
-                            .collect();
-                        self.heights.sort_unstable_by(|a, b| b.cmp(a));
-                        self.heights.dedup();
-                        self.quality = 0;
-                        if let Some(source) = media["thumbnail"].as_str().map(str::to_owned) {
-                            let events = self.events.clone();
-                            self.runtime.spawn(async move {
-                                if thumbnail::cache(&source).await.is_some() {
-                                    let _ = events.send(Event::PreviewReady);
-                                }
-                            });
-                        }
-                        self.media = Some((source, media));
-                        self.status.clear();
+                        self.streams = streams;
+                        self.select_stream(0);
+                        self.status = if self.retry_id.is_some() {
+                            "Choose a stream and select Retry download to reuse the saved options."
+                                .into()
+                        } else {
+                            String::new()
+                        };
                     }
                     Err(error) => {
+                        self.retry_id = None;
                         self.append_terminal(PEACH, &error);
                         self.status = error;
                     }
+                }
+            }
+            Event::Resolved(id, title, thumbnail) => {
+                if let Some(item) = self
+                    .history
+                    .iter_mut()
+                    .find(|item| item.id == id && item.status == "downloading")
+                {
+                    item.title = title;
+                    item.thumbnail = thumbnail;
                 }
             }
             Event::Progress(progress) => {
@@ -921,6 +1281,9 @@ impl MeowLoad {
                             .unwrap_or_else(|| "yt-dlp could not complete the download.".into());
                     }
                     item.status.clone_from(&progress.status);
+                    if let Some(path) = &progress.file_path {
+                        item.file_path = Some(path.clone());
+                    }
                     item.progress = Some(progress);
                     if terminal {
                         let success = item.status == "finished";
@@ -930,7 +1293,7 @@ impl MeowLoad {
                             format!("[yt-dlp] Download failed: {}", item.title)
                         };
                         self.append_terminal(if success { ACCENT } else { PEACH }, &message);
-                        self.persist();
+                        self.pump_queue();
                         #[cfg(windows)]
                         self.refresh_disk_space();
                     }
@@ -942,7 +1305,7 @@ impl MeowLoad {
                 if let Some(item) = self.history.iter_mut().find(|item| item.id == id) {
                     item.status = "error".into();
                 }
-                self.persist();
+                self.pump_queue();
             }
             Event::Cancelled(id) => {
                 if let Some(item) = self.history.iter_mut().find(|item| item.id == id) {
@@ -950,7 +1313,7 @@ impl MeowLoad {
                     let message = format!("[yt-dlp] Download cancelled: {}", item.title);
                     self.append_terminal(MUTED, &message);
                 }
-                self.persist();
+                self.pump_queue();
             }
         }
     }
@@ -1158,7 +1521,49 @@ impl MeowLoad {
             ));
         }
 
-        if let Some((source, media)) = &self.media {
+        page = page.child(
+            div().flex().items_center().justify_end().child(
+                Button::new("toggle-batch")
+                    .label(if self.show_batch {
+                        "Hide batch downloads"
+                    } else {
+                        "Batch downloads"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_batch = !this.show_batch;
+                        cx.notify();
+                    })),
+            ),
+        );
+        if self.show_batch {
+            page =
+                page.child(
+                    panel()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Batch downloads"),
+                        )
+                        .child(Input::new(&self.batch_urls).h(px(94.)))
+                        .child(div().text_sm().text_color(rgb(MUTED)).child(
+                            "Uses best available quality, MP4, and your default save folder.",
+                        ))
+                        .child(
+                            div().flex().justify_end().child(
+                                Button::new("start-batch")
+                                    .primary()
+                                    .label("Queue downloads")
+                                    .disabled(!self.ready)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.download_batch(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                );
+        }
+
+        if let Some((source, media)) = self.streams.get(self.selected_stream) {
             let audio = self.container >= 3;
             let quality_choices = if audio {
                 std::iter::once("Best audio".to_owned())
@@ -1176,6 +1581,22 @@ impl MeowLoad {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(media["title"].as_str().unwrap_or(&source.url).to_owned()),
                     )
+                    .when(self.streams.len() > 1, |card| {
+                        let choices = self
+                            .streams
+                            .iter()
+                            .enumerate()
+                            .map(|(index, (source, media))| stream_label(index, source, media))
+                            .collect();
+                        card.child(div().flex().child(option_menu(
+                            "stream-choice",
+                            "Stream",
+                            choices,
+                            self.selected_stream,
+                            MeowLoad::select_stream,
+                            cx,
+                        )))
+                    })
                     .when_some(
                         media["thumbnail"]
                             .as_str()
@@ -1199,57 +1620,69 @@ impl MeowLoad {
                             )
                         },
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(option_menu(
-                                "format",
-                                "Format",
-                                CONTAINERS
-                                    .iter()
-                                    .map(|format| format.to_uppercase())
-                                    .collect(),
-                                self.container,
-                                |view, index| {
-                                    view.container = index;
-                                    view.quality = 0;
-                                },
-                                cx,
-                            ))
-                            .child(option_menu(
-                                "quality",
-                                "Quality",
-                                quality_choices,
-                                self.quality,
-                                |view, index| view.quality = index,
-                                cx,
-                            ))
-                            .when(!audio, |row| {
-                                row.child(option_menu(
-                                    "subtitles",
-                                    "Subtitles",
-                                    SUBTITLE_MODES.iter().map(|mode| mode.to_string()).collect(),
-                                    self.subtitles,
-                                    |view, index| view.subtitles = index,
+                    .when(self.retry_id.is_none(), |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(option_menu(
+                                    "format",
+                                    "Format",
+                                    CONTAINERS
+                                        .iter()
+                                        .map(|format| format.to_uppercase())
+                                        .collect(),
+                                    self.container,
+                                    |view, index| {
+                                        view.container = index;
+                                        view.quality = 0;
+                                    },
                                     cx,
                                 ))
-                            }),
-                    )
+                                .child(option_menu(
+                                    "quality",
+                                    "Quality",
+                                    quality_choices,
+                                    self.quality,
+                                    |view, index| view.quality = index,
+                                    cx,
+                                ))
+                                .when(!audio, |row| {
+                                    row.child(option_menu(
+                                        "subtitles",
+                                        "Subtitles",
+                                        SUBTITLE_MODES
+                                            .iter()
+                                            .map(|mode| mode.to_string())
+                                            .collect(),
+                                        self.subtitles,
+                                        |view, index| view.subtitles = index,
+                                        cx,
+                                    ))
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .items_end()
                             .gap_3()
-                            .child(field("Save to", &self.folder))
-                            .when(!audio && self.subtitles > 0, |row| {
-                                row.child(field("Subtitle language", &self.language))
+                            .when(self.retry_id.is_none(), |row| {
+                                row.child(field("Save to", &self.folder))
                             })
+                            .when(
+                                self.retry_id.is_none() && !audio && self.subtitles > 0,
+                                |row| row.child(field("Subtitle language", &self.language)),
+                            )
                             .child(
                                 Button::new("download")
                                     .primary()
-                                    .label("Download")
+                                    .label(if self.retry_id.is_some() {
+                                        "Retry download"
+                                    } else {
+                                        "Download"
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.download(cx);
                                         cx.notify();
@@ -1303,11 +1736,7 @@ impl MeowLoad {
                     })
                 }),
         );
-        let active_count = self
-            .history
-            .iter()
-            .filter(|item| item.status == "downloading")
-            .count();
+        let active_count = self.history.iter().filter(|item| is_active(item)).count();
         let filters = [
             "All".to_owned(),
             format!("Active ({active_count})"),
@@ -1353,7 +1782,7 @@ impl MeowLoad {
             )
             .filter(|item| {
                 let group = match item.status.as_str() {
-                    "downloading" => 1,
+                    "downloading" | "queued" => 1,
                     "finished" => 2,
                     _ => 3,
                 };
@@ -1393,6 +1822,7 @@ impl MeowLoad {
             let status = match (&*item.status, &item.progress) {
                 ("downloading", Some(progress)) => progress.phase.clone(),
                 ("downloading", None) => "Starting…".into(),
+                ("queued", _) => "Queued".into(),
                 ("finished", _) => "Completed".into(),
                 ("error", _) => "Download failed".into(),
                 ("cancelled", _) => "Cancelled".into(),
@@ -1517,6 +1947,18 @@ impl MeowLoad {
                                 })),
                         ),
                     );
+            } else if item.status == "queued" {
+                row = row.child(
+                    div().flex().justify_end().child(
+                        Button::new((ElementId::from("cancel-queued"), id.clone()))
+                            .label("Cancel")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.queued_sources.remove(&id);
+                                this.handle(Event::Cancelled(id.clone()));
+                                cx.notify();
+                            })),
+                    ),
+                );
             } else {
                 let output = item.output_dir.clone();
                 row = row.child(
@@ -1524,6 +1966,40 @@ impl MeowLoad {
                         .flex()
                         .justify_end()
                         .gap_2()
+                        .when_some(
+                            item.file_path.clone().filter(|_| item.status == "finished"),
+                            |actions, path| {
+                                actions.child(
+                                    Button::new((ElementId::from("open-file"), id.clone()))
+                                        .label("Open file")
+                                        .primary()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_download(&path);
+                                            cx.notify();
+                                        })),
+                                )
+                            },
+                        )
+                        .when(can_retry(item), |actions| {
+                            let retry = id.clone();
+                            actions.child(
+                                Button::new((ElementId::from("retry-download"), id.clone()))
+                                    .label("Retry")
+                                    .primary()
+                                    .disabled(
+                                        !self.ready
+                                            || (self.busy
+                                                && item
+                                                    .plan
+                                                    .as_ref()
+                                                    .is_some_and(|plan| plan.browser)),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.retry(&retry);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new((ElementId::from("folder"), id.clone()))
                                 .label("Open folder")
@@ -1567,6 +2043,7 @@ impl MeowLoad {
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
+                    .track_scroll(&self.downloads_scroll)
                     .child(page.child(downloads)),
             )
     }
@@ -1684,7 +2161,24 @@ fn main() {
 
 #[cfg(test)]
 mod settings_tests {
-    use super::Settings;
+    use super::{Settings, batch_links};
+
+    #[test]
+    fn batch_validates_lines_and_deduplicates_in_input_order() {
+        assert_eq!(
+            batch_links(
+                " https://example.com/2\r\n\r\nhttp://example.com/1\nhttps://example.com/2"
+            )
+            .unwrap(),
+            ["https://example.com/2", "http://example.com/1"]
+        );
+        assert!(
+            batch_links("https://example.com/1\nfile:///video.mp4")
+                .unwrap_err()
+                .contains("Line 2")
+        );
+        assert!(batch_links(" ").is_err());
+    }
 
     #[test]
     fn settings_use_defaults_and_can_be_replaced() {
@@ -1695,11 +2189,13 @@ mod settings_tests {
         let saved = Settings {
             download_folder: "Custom Media Folder".into(),
             warp_port: "40000".parse().ok(),
+            parallel_downloads: 4,
         };
         saved.save(path).unwrap();
         let loaded = Settings::load(path);
         assert_eq!(loaded.download_folder, saved.download_folder);
         assert_eq!(loaded.warp_port.unwrap().get(), 40000);
+        assert_eq!(loaded.parallel_downloads, 4);
 
         Settings::default().save(path).unwrap();
         assert!(Settings::load(path).download_folder.is_empty());

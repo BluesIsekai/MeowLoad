@@ -22,6 +22,10 @@ On Windows, the first browser inspection downloads a private Python runtime and 
 
 On macOS and Linux, browser inspection uses [Playwright for Python](https://playwright.dev/python/docs/intro) with installed Chrome, Edge, or Playwright Chromium.
 
+When browser inspection finds multiple playable streams, choose one in the **Stream** menu before downloading. Use **Batch downloads** for a list of URLs, one per line. Batch uses regular inspection, best available quality, MP4, and the default save folder. Set the number of simultaneous downloads in **Settings**.
+
+New history entries record the finished file for **Open file** and retain the original download options for **Retry**. Browser retries open the source page again so you can capture a fresh stream.
+
 To route inspection and downloads through Cloudflare, open WARP and enable **Local proxy** under **Preferences → Advanced → Configure Proxy**. Connect WARP in Local proxy mode, then save the configured port under **Settings → Cloudflare WARP proxy port** in MeowLoad. Leave the field blank to use the system connection, including WARP’s **Traffic and DNS** mode. [Cloudflare WARP modes](https://developers.cloudflare.com/warp-client/warp-modes/)
 
 MeowLoad reuses tools from the previous app's data directory. The GPUI app stores its own download history in `Meowload/history.json` under `%APPDATA%`. To migrate history from the old Tauri app, save the JSON array from its webview local storage key `meowload_download_history` as a JSON file. Select **Import history** in **Settings** and choose that file. Repeat imports skip existing download IDs.

@@ -31,6 +31,7 @@ pub struct DownloadProgressPayload {
     pub phase: String,
     pub status: String, // "downloading" | "finished" | "error"
     pub error: Option<String>,
+    pub file_path: Option<std::path::PathBuf>,
 }
 
 pub struct DownloadManager {
@@ -140,12 +141,22 @@ pub struct MediaSource {
     pub proxy: Option<String>,
 }
 
+pub type InspectedMedia = (MediaSource, Value);
+
+pub fn has_hls_formats(media: &Value) -> bool {
+    media["formats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|format| matches!(format["protocol"].as_str(), Some("m3u8" | "m3u8_native")))
+}
+
 pub async fn inspect_with_browser(
     url: String,
     proxy: Option<String>,
     activity: impl Fn(bool, String),
     status: impl Fn(String),
-) -> Result<(MediaSource, Value), String> {
+) -> Result<Vec<InspectedMedia>, String> {
     #[cfg(windows)]
     let mut command = crate::browser_runtime::capture_command(&status).await?;
     #[cfg(not(windows))]
@@ -188,18 +199,30 @@ pub async fn inspect_with_browser(
         false,
         "Browser detected media. Checking download formats…".into(),
     );
-    for mut source in candidates {
+    let inspected = futures_util::future::join_all(candidates.into_iter().map(|mut source| {
+        let activity = &activity;
         source.proxy.clone_from(&proxy);
-        if let Ok(Ok(mut media)) =
-            tokio::time::timeout(Duration::from_secs(10), inspect_source(&source, &activity)).await
-        {
+        async move {
+            let mut media =
+                tokio::time::timeout(Duration::from_secs(10), inspect_source(&source, activity))
+                    .await
+                    .ok()?
+                    .ok()?;
             if let Some(title) = &source.title {
                 media["title"] = Value::String(title.clone());
             }
-            return Ok((source, media));
+            Some((source, media))
         }
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if inspected.is_empty() {
+        Err("The browser detected media, but yt-dlp could not inspect any of the streams.".into())
+    } else {
+        Ok(inspected)
     }
-    Err("The browser detected media, but yt-dlp could not inspect any of the streams.".into())
 }
 
 pub async fn get_media_info(
@@ -398,6 +421,7 @@ pub async fn start_download(
     output_dir: String,
     container: String,
     has_hls_formats: bool,
+    batch: bool,
     state: &DownloadManager,
 ) -> Result<(), String> {
     let bin_dir = get_binaries_dir()?;
@@ -448,7 +472,10 @@ pub async fn start_download(
 
     let audio_formats = ["mp3", "m4a", "flac", "wav", "aac", "opus"];
     let is_audio_only = audio_formats.contains(&target_container.as_str());
-    let output_stem = output_stem(source.title.as_deref());
+    let mut output_stem = output_stem(source.title.as_deref());
+    if batch {
+        output_stem.push_str(&format!(" [{id}]"));
+    }
 
     let mut args = vec![
         "--ignore-config".into(),
@@ -513,6 +540,9 @@ pub async fn start_download(
 
     args.extend([
         "--newline".into(),
+        "--no-simulate".into(),
+        "--print".into(),
+        "after_move:MEOW_FILE:%(filepath)j".into(),
         "--progress".into(),
         "--progress-delta".into(),
         "0.25".into(),
@@ -574,6 +604,7 @@ pub async fn start_download(
         phase: "Starting…".into(),
         status: "downloading".into(),
         error: None,
+        file_path: None,
     });
 
     let download_id = id.clone();
@@ -598,6 +629,7 @@ pub async fn start_download(
         });
 
         let mut reader = BufReader::new(stdout).lines();
+        let mut file_path = None;
 
         while let Ok(Some(line)) = reader.next_line().await {
             let line_str = line.trim();
@@ -606,6 +638,8 @@ pub async fn start_download(
                 if let Some(update) = parse_progress(&download_id, data) {
                     progress(update);
                 }
+            } else if let Some(path) = line_str.strip_prefix("MEOW_FILE:") {
+                file_path = serde_json::from_str::<std::path::PathBuf>(path).ok();
             } else if line_str == "MEOW_PROCESSING:started" {
                 activity(false, "[yt-dlp] Processing media…".into());
                 progress(DownloadProgressPayload {
@@ -619,6 +653,7 @@ pub async fn start_download(
                     phase: "Processing media…".into(),
                     status: "downloading".into(),
                     error: None,
+                    file_path: None,
                 });
             } else if !line_str.is_empty() {
                 activity(false, format!("[yt-dlp] {line_str}"));
@@ -641,6 +676,7 @@ pub async fn start_download(
             phase: String::new(),
             status: if success { "finished" } else { "error" }.into(),
             error,
+            file_path: if success { file_path } else { None },
         });
     });
 
@@ -690,6 +726,7 @@ fn parse_progress(id: &str, data: &str) -> Option<DownloadProgressPayload> {
         phase,
         status: "downloading".into(),
         error: None,
+        file_path: None,
     })
 }
 
@@ -704,7 +741,7 @@ pub async fn cancel_download(id: String, state: &DownloadManager) -> Result<bool
     }
 }
 
-fn download_path(path: &str) -> Result<std::path::PathBuf, String> {
+pub fn download_path(path: &str) -> Result<std::path::PathBuf, String> {
     if path.trim().is_empty() {
         dirs::download_dir()
             .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
