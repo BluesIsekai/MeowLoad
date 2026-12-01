@@ -3493,6 +3493,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "open",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

@@ -1,9 +1,13 @@
 use crate::bin_manager::{self, get_binaries_dir};
+use futures_util::StreamExt;
+use regex::Regex;
+use reqwest::Url;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -126,7 +130,108 @@ pub async fn check_and_prepare_binaries(
     Ok(true)
 }
 
-pub async fn get_media_info(url: String, activity: impl Fn(bool, String)) -> Result<Value, String> {
+#[derive(Clone)]
+pub struct MediaSource {
+    pub url: String,
+    pub referer: Option<String>,
+    pub proxy: Option<String>,
+}
+
+pub async fn get_media_info(
+    url: String,
+    proxy: Option<String>,
+    activity: impl Fn(bool, String),
+) -> Result<(MediaSource, Value), String> {
+    let source = MediaSource {
+        url,
+        referer: None,
+        proxy,
+    };
+    let original_error = match inspect_source(&source, &activity).await {
+        Ok(media) => return Ok((source, media)),
+        Err(error) => error,
+    };
+
+    activity(
+        false,
+        "Looking for HLS playlists in the page source…".into(),
+    );
+    let Ok((page_url, candidates)) = page_playlists(&source).await else {
+        return Err(original_error);
+    };
+    for candidate in candidates {
+        let playlist = MediaSource {
+            url: candidate.into(),
+            referer: Some(page_url.clone().into()),
+            proxy: source.proxy.clone(),
+        };
+        if let Ok(Ok(media)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            inspect_source(&playlist, &activity),
+        )
+        .await
+        {
+            activity(false, "Found an HLS playlist in the page source.".into());
+            return Ok((playlist, media));
+        }
+    }
+    Err(original_error)
+}
+
+async fn page_playlists(source: &MediaSource) -> Result<(Url, Vec<Url>), reqwest::Error> {
+    let mut client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("Mozilla/5.0");
+    if let Some(proxy) = &source.proxy {
+        client = client.proxy(reqwest::Proxy::all(proxy)?);
+    }
+    let response = client
+        .build()?
+        .get(&source.url)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut page_url = response.url().clone();
+    page_url.set_fragment(None);
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while body.len() < 2 * 1024 * 1024 {
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
+        let chunk = chunk?;
+        let remaining = 2 * 1024 * 1024 - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+    let candidates = extract_playlists(&page_url, &String::from_utf8_lossy(&body));
+    Ok((page_url, candidates))
+}
+
+fn extract_playlists(page_url: &Url, body: &str) -> Vec<Url> {
+    static PLAYLIST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)((?:https?://|//)?[a-z0-9_%~!$&*+@./=:\[\]-]+\.m3u8(?:\?[^\s"'<>#`\\]*)?)(?:[\s"'<>#`\\,;)]|$)"#)
+            .expect("valid playlist URL pattern")
+    });
+    let body = body
+        .replace(r"\/", "/")
+        .replace(r"\u0026", "&")
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&");
+    let mut seen = HashSet::new();
+    PLAYLIST
+        .captures_iter(&body)
+        .filter_map(|captures| page_url.join(&captures[1]).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url != page_url)
+        .filter(|url| seen.insert(url.clone()))
+        .take(8)
+        .collect()
+}
+
+async fn inspect_source(
+    source: &MediaSource,
+    activity: &impl Fn(bool, String),
+) -> Result<Value, String> {
     let bin_dir = get_binaries_dir()?;
     let ytdlp_name = if cfg!(target_os = "windows") {
         "yt-dlp.exe"
@@ -142,9 +247,14 @@ pub async fn get_media_info(url: String, activity: impl Fn(bool, String)) -> Res
         "utf-8",
         "--dump-single-json",
         "--no-playlist",
-        "--",
-        &url,
     ]);
+    if let Some(referer) = &source.referer {
+        cmd.args(["--referer", referer]);
+    }
+    if let Some(proxy) = &source.proxy {
+        cmd.args(["--proxy", proxy]);
+    }
+    cmd.args(["--", &source.url]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -168,10 +278,11 @@ pub async fn start_download(
     progress: impl Fn(DownloadProgressPayload) + Send + Sync + 'static,
     activity: impl Fn(bool, String) + Clone + Send + Sync + 'static,
     id: String,
-    url: String,
+    source: MediaSource,
     format_id: String,
     output_dir: String,
     container: String,
+    has_hls_formats: bool,
     state: &DownloadManager,
 ) -> Result<(), String> {
     let bin_dir = get_binaries_dir()?;
@@ -303,10 +414,19 @@ pub async fn start_download(
     args.push("10".to_string());
     args.push("--fragment-retries".to_string());
     args.push("10".to_string());
+    if has_hls_formats {
+        args.push("--abort-on-unavailable-fragments".into());
+    }
 
     args.push("--no-playlist".into());
+    if let Some(referer) = source.referer {
+        args.extend(["--referer".into(), referer]);
+    }
+    if let Some(proxy) = source.proxy {
+        args.extend(["--proxy".into(), proxy]);
+    }
     args.push("--".into());
-    args.push(url);
+    args.push(source.url);
 
     let mut cmd = Command::new(&ytdlp_path);
     cmd.kill_on_drop(true)
@@ -483,7 +603,35 @@ pub fn open_file_location(path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_progress;
+    use super::{extract_playlists, parse_progress};
+    use reqwest::Url;
+
+    #[test]
+    fn finds_static_playlists_and_preserves_query_parameters() {
+        let page = Url::parse("https://example.com/watch/episode").unwrap();
+        let html = r#"
+            <video src="../media/main.M3U8?token=abc&amp;expires=123"></video>
+            <a href="//cdn.example.net:8443/live.m3u8">Playlist</a>
+            <script type="application/json">
+                {"url":"https:\/\/cdn.example.net\/vod.m3u8?x=1\u0026y=2"}
+            </script>
+            <a href="/media/main.M3U8?token=abc&#38;expires=123">Duplicate</a>
+            <a href="fake.m3u8.js">Script</a>
+        "#;
+
+        let urls: Vec<_> = extract_playlists(&page, html)
+            .into_iter()
+            .map(|url| url.to_string())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.com/media/main.M3U8?token=abc&expires=123",
+                "https://cdn.example.net:8443/live.m3u8",
+                "https://cdn.example.net/vod.m3u8?x=1&y=2",
+            ]
+        );
+    }
 
     #[test]
     fn parses_estimated_stream_progress() {

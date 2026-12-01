@@ -205,7 +205,7 @@ enum Event {
     PreviewReady,
     SetupProgress(bin_manager::DownloadProgress),
     Setup(Result<bool, String>),
-    Inspected(String, Result<Value, String>),
+    Inspected(Result<(commands::MediaSource, Value), String>),
     Progress(commands::DownloadProgressPayload),
     Failed(String, String),
     Cancelled(String),
@@ -219,13 +219,14 @@ struct MeowLoad {
     events: mpsc::UnboundedSender<Event>,
     manager: Arc<commands::DownloadManager>,
     url: Entity<InputState>,
+    warp_port: Entity<InputState>,
     folder: Entity<InputState>,
     language: Entity<InputState>,
     status: String,
     ready: bool,
     busy: bool,
     mascot_leaps: usize,
-    media: Option<(String, Value)>,
+    media: Option<(commands::MediaSource, Value)>,
     heights: Vec<u64>,
     container: usize,
     quality: usize,
@@ -268,7 +269,7 @@ impl MeowLoad {
             }
         }
 
-        let url = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a media URL"));
+        let url = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a media or M3U8 URL"));
         cx.subscribe(&url, |view, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && view.ready && !view.busy {
                 view.inspect(cx);
@@ -290,6 +291,7 @@ impl MeowLoad {
             events,
             manager: Arc::new(commands::DownloadManager::new()),
             url,
+            warp_port: cx.new(|cx| InputState::new(window, cx).placeholder("Optional, e.g. 40000")),
             folder: cx.new(|cx| InputState::new(window, cx).placeholder("Downloads (default)")),
             language: cx.new(|cx| InputState::new(window, cx).placeholder("en")),
             status: String::new(),
@@ -472,26 +474,42 @@ impl MeowLoad {
             self.append_terminal(PEACH, "Enter an HTTP or HTTPS media URL.");
             return;
         }
+        let port = self.warp_port.read(cx).value();
+        let port = port.trim();
+        let proxy = if port.is_empty() {
+            None
+        } else {
+            let Ok(port) = port.parse::<std::num::NonZeroU16>() else {
+                self.status = "Enter a Cloudflare WARP proxy port from 1 to 65535.".into();
+                return;
+            };
+            Some(format!("http://127.0.0.1:{port}"))
+        };
         self.busy = true;
         self.media = None;
         self.status = "Inspecting media…".into();
         self.append_terminal(ACCENT, "[yt-dlp] Inspecting media…");
         let events = self.events.clone();
         self.runtime.spawn(async move {
-            let result = commands::get_media_info(url.clone(), |error, line| {
+            let result = commands::get_media_info(url, proxy, |error, line| {
                 let _ = events.send(Event::Activity(error, line));
             })
             .await;
-            let _ = events.send(Event::Inspected(url, result));
+            let _ = events.send(Event::Inspected(result));
         });
     }
 
     fn download(&mut self, cx: &App) {
-        let Some((url, media)) = &self.media else {
+        let Some((source, media)) = &self.media else {
             return;
         };
-        let url = url.clone();
-        let title = media["title"].as_str().unwrap_or(&url).to_owned();
+        let source = source.clone();
+        let has_hls_formats = media["formats"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|format| matches!(format["protocol"].as_str(), Some("m3u8" | "m3u8_native")));
+        let title = media["title"].as_str().unwrap_or(&source.url).to_owned();
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -545,10 +563,11 @@ impl MeowLoad {
                     let _ = activity.send(Event::Activity(error, line));
                 },
                 id.clone(),
-                url,
+                source,
                 format,
                 output_dir,
                 container,
+                has_hls_formats,
                 &manager,
             )
             .await
@@ -604,10 +623,10 @@ impl MeowLoad {
                     self.append_terminal(PEACH, &self.status.clone());
                 }
             }
-            Event::Inspected(url, result) => {
+            Event::Inspected(result) => {
                 self.busy = false;
                 match result {
-                    Ok(media) => {
+                    Ok((source, media)) => {
                         self.append_terminal(ACCENT, "[yt-dlp] Media inspection complete.");
                         self.heights = media["formats"]
                             .as_array()
@@ -631,7 +650,7 @@ impl MeowLoad {
                                 }
                             });
                         }
-                        self.media = Some((url, media));
+                        self.media = Some((source, media));
                         self.status.clear();
                     }
                     Err(error) => {
@@ -855,7 +874,8 @@ impl MeowLoad {
                                         cx.notify();
                                     })),
                             ),
-                    ),
+                    )
+                    .child(field("Cloudflare WARP proxy port", &self.warp_port)),
             );
 
         if !self.status.is_empty() {
@@ -878,7 +898,7 @@ impl MeowLoad {
             ));
         }
 
-        if let Some((url, media)) = &self.media {
+        if let Some((source, media)) = &self.media {
             let audio = self.container >= 3;
             let quality_choices = if audio {
                 std::iter::once("Best audio".to_owned())
@@ -894,7 +914,7 @@ impl MeowLoad {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(media["title"].as_str().unwrap_or(url).to_owned()),
+                            .child(media["title"].as_str().unwrap_or(&source.url).to_owned()),
                     )
                     .when_some(
                         media["thumbnail"]
