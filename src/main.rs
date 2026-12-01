@@ -44,6 +44,7 @@ const MASCOT: &str = "mascot.svg";
 const PAW: &str = "paw.svg";
 const DOWNLOAD_ICON: &str = "download.svg";
 const TERMINAL_ICON: &str = "terminal.svg";
+const SETTINGS_ICON: &str = "settings.svg";
 
 struct MeowLoadAssets;
 
@@ -54,13 +55,14 @@ impl AssetSource for MeowLoadAssets {
             PAW => include_bytes!("../assets/paw.svg"),
             DOWNLOAD_ICON => include_bytes!("../assets/download.svg"),
             TERMINAL_ICON => include_bytes!("../assets/terminal.svg"),
+            SETTINGS_ICON => include_bytes!("../assets/settings.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok([MASCOT, PAW, DOWNLOAD_ICON, TERMINAL_ICON]
+        Ok([MASCOT, PAW, DOWNLOAD_ICON, TERMINAL_ICON, SETTINGS_ICON]
             .into_iter()
             .filter(|name| name.starts_with(path))
             .map(SharedString::from)
@@ -220,8 +222,39 @@ enum Event {
     DiskSpace(u64, Option<u64>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Downloads,
+    Terminal,
+    Settings,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    download_folder: String,
+    warp_port: Option<std::num::NonZeroU16>,
+}
+
+impl Settings {
+    fn load(directory: &std::path::Path) -> Self {
+        std::fs::read(directory.join("settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, directory: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(directory)?;
+        let file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer_pretty(file.as_file(), self)?;
+        file.persist(directory.join("settings.json"))?;
+        Ok(())
+    }
+}
+
 struct MeowLoad {
-    show_terminal: bool,
+    page: Page,
     terminal_output: VecDeque<(u32, String)>,
     terminal_scroll: ScrollHandle,
     runtime: Runtime,
@@ -229,7 +262,10 @@ struct MeowLoad {
     manager: Arc<commands::DownloadManager>,
     url: Entity<InputState>,
     warp_port: Entity<InputState>,
+    default_folder: Entity<InputState>,
     folder: Entity<InputState>,
+    settings: Settings,
+    settings_notice: String,
     language: Entity<InputState>,
     status: String,
     ready: bool,
@@ -296,17 +332,22 @@ impl MeowLoad {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search downloads"));
         cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
-        let folder = cx.new(|cx| InputState::new(window, cx).placeholder("Downloads (default)"));
+        let settings = bin_manager::data_dir()
+            .map(|dir| Settings::load(&dir))
+            .unwrap_or_default();
+        let folder = cx.new(|cx| InputState::new(window, cx).placeholder("Use default folder"));
         #[cfg(windows)]
         cx.subscribe(&folder, |view, folder, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Blur) {
-                view.disk_folder = folder.read(cx).value().trim().to_owned();
+                view.disk_folder = view
+                    .download_folder(folder.read(cx).value().trim())
+                    .to_owned();
                 view.refresh_disk_space();
             }
         })
         .detach();
         let mut view = Self {
-            show_terminal: false,
+            page: Page::Downloads,
             terminal_output: VecDeque::new(),
             terminal_scroll: ScrollHandle::new(),
             search,
@@ -315,8 +356,26 @@ impl MeowLoad {
             events,
             manager: Arc::new(commands::DownloadManager::new()),
             url,
-            warp_port: cx.new(|cx| InputState::new(window, cx).placeholder("Optional, e.g. 40000")),
+            warp_port: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Optional, e.g. 40000")
+                    .default_value(
+                        settings
+                            .warp_port
+                            .map(|port| port.to_string())
+                            .unwrap_or_default(),
+                    )
+            }),
+            default_folder: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("System Downloads folder")
+                    .default_value(settings.download_folder.clone())
+            }),
             folder,
+            #[cfg(windows)]
+            disk_folder: settings.download_folder.clone(),
+            settings,
+            settings_notice: String::new(),
             language: cx.new(|cx| InputState::new(window, cx).placeholder("en")),
             status: String::new(),
             ready: false,
@@ -333,13 +392,53 @@ impl MeowLoad {
             disk_check: 0,
             #[cfg(windows)]
             disk_space: None,
-            #[cfg(windows)]
-            disk_folder: String::new(),
         };
         #[cfg(windows)]
         view.refresh_disk_space();
         view.setup();
         view
+    }
+
+    fn download_folder<'a>(&'a self, override_folder: &'a str) -> &'a str {
+        if override_folder.is_empty() {
+            &self.settings.download_folder
+        } else {
+            override_folder
+        }
+    }
+
+    fn save_settings(&mut self, cx: &App) {
+        let port = self.warp_port.read(cx).value();
+        let warp_port = match port.trim() {
+            "" => None,
+            value => match value.parse() {
+                Ok(port) => Some(port),
+                Err(_) => {
+                    self.settings_notice = "Enter a WARP proxy port from 1 to 65535.".into();
+                    return;
+                }
+            },
+        };
+        let settings = Settings {
+            download_folder: self.default_folder.read(cx).value().trim().to_owned(),
+            warp_port,
+        };
+        let result = bin_manager::data_dir()
+            .and_then(|dir| settings.save(&dir).map_err(|error| error.to_string()));
+        match result {
+            Ok(()) => {
+                self.settings = settings;
+                self.settings_notice = "Settings saved.".into();
+                #[cfg(windows)]
+                {
+                    self.disk_folder = self
+                        .download_folder(self.folder.read(cx).value().trim())
+                        .to_owned();
+                    self.refresh_disk_space();
+                }
+            }
+            Err(error) => self.settings_notice = format!("Could not save settings. {error}"),
+        }
     }
 
     #[cfg(windows)]
@@ -484,18 +583,107 @@ impl MeowLoad {
                             view.history.push(item);
                             count += 1;
                         }
-                        view.status = format!("Imported {count} downloads.");
+                        view.settings_notice = format!("Imported {count} downloads.");
                         if count > 0 {
                             view.persist();
                         }
                     }
                     Ok(None) => return,
-                    Err(error) => view.status = format!("Could not import history. {error}"),
+                    Err(error) => {
+                        view.settings_notice = format!("Could not import history. {error}")
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn choose_default_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a default download folder".into()),
+        });
+        cx.spawn_in(window, async move |view, window| {
+            let result = selection
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()));
+            let _ = view.update_in(window, |view, window, cx| {
+                match result {
+                    Ok(Some(paths)) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            view.default_folder.update(cx, |input, cx| {
+                                input.set_value(path.to_string_lossy().into_owned(), window, cx);
+                            });
+                            view.settings_notice.clear();
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(error) => {
+                        view.settings_notice = format!("Could not choose a folder. {error}")
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn settings_view(&self, cx: &Context<Self>) -> impl IntoElement {
+        let section = |title| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_5()
+                .rounded_2xl()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(SURFACE))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        };
+        let hint = |text: &'static str| div().text_sm().text_color(rgb(MUTED)).child(text);
+        div()
+            .id("settings")
+            .size_full()
+            .overflow_y_scroll()
+            .child(div().w_full().max_w(px(820.)).mx_auto().p_6().flex().flex_col().gap_4()
+                .child(div().text_xl().font_weight(FontWeight::BOLD).child("Settings"))
+                .child(section("Default save folder")
+                    .child(div().flex().items_center().gap_2()
+                        .child(div().min_w(px(0.)).flex_1().child(Input::new(&self.default_folder)))
+                        .child(Button::new("browse-default").label("Browse…")
+                            .on_click(cx.listener(|view, _, window, cx| view.choose_default_folder(window, cx)))))
+                    .child(hint("Leave blank to use the system Downloads folder. You can override this when starting a download.")))
+                .child(section("Cloudflare WARP proxy port")
+                    .child(div().w(px(220.)).child(Input::new(&self.warp_port)))
+                    .child(hint("Enter the port from WARP’s Local proxy mode. Leave blank to use the system connection.")))
+                .child(div().flex().items_center().gap_3()
+                    .child(Button::new("save-settings").label("Save settings").primary()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.save_settings(cx);
+                            cx.notify();
+                        })))
+                    .when(!self.settings_notice.is_empty(), |row| {
+                        row.child(div().text_sm().text_color(rgb(MUTED)).child(self.settings_notice.clone()))
+                    }))
+                .child(section("Download history")
+                    .child(hint("Import a MeowLoad history JSON file or clear inactive entries. Downloaded files stay on disk."))
+                    .child(div().flex().flex_wrap().gap_2()
+                        .child(Button::new("import").label("Import history")
+                            .on_click(cx.listener(|view, _, _, cx| view.import_history(cx))))
+                        .child(Button::new("clear").label("Clear history")
+                            .disabled(self.history.iter().all(|item| item.status == "downloading"))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.history.retain(|item| item.status == "downloading");
+                                view.persist();
+                                view.settings_notice = "Inactive history entries cleared.".into();
+                                cx.notify();
+                            })))))
+            )
     }
 
     fn setup(&mut self) {
@@ -520,17 +708,10 @@ impl MeowLoad {
             self.append_terminal(PEACH, "Enter an HTTP or HTTPS media URL.");
             return;
         }
-        let port = self.warp_port.read(cx).value();
-        let port = port.trim();
-        let proxy = if port.is_empty() {
-            None
-        } else {
-            let Ok(port) = port.parse::<std::num::NonZeroU16>() else {
-                self.status = "Enter a Cloudflare WARP proxy port from 1 to 65535.".into();
-                return;
-            };
-            Some(format!("http://127.0.0.1:{port}"))
-        };
+        let proxy = self
+            .settings
+            .warp_port
+            .map(|port| format!("http://127.0.0.1:{port}"));
         self.busy = true;
         self.media = None;
         self.status = if use_browser {
@@ -573,7 +754,9 @@ impl MeowLoad {
             .unwrap_or_default()
             .as_nanos()
             .to_string();
-        let output_dir = self.folder.read(cx).value().trim().to_owned();
+        let output_dir = self
+            .download_folder(self.folder.read(cx).value().trim())
+            .to_owned();
         let container = CONTAINERS[self.container].to_owned();
         let mut format = if self.container >= 3 {
             format!("bestaudio/best:{}", AUDIO_QUALITIES[self.quality])
@@ -888,7 +1071,7 @@ impl MeowLoad {
                     .label("Open downloads")
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Err(error) =
-                            commands::open_file_location(&this.folder.read(cx).value())
+                            commands::open_file_location(&this.settings.download_folder)
                         {
                             this.status = error;
                             cx.notify();
@@ -952,12 +1135,6 @@ impl MeowLoad {
                                         cx.notify();
                                     })),
                             ),
-                    )
-                    .child(
-                        div()
-                            .w(px(218.))
-                            .max_w_full()
-                            .child(field("Cloudflare WARP proxy port", &self.warp_port)),
                     ),
             );
 
@@ -1124,22 +1301,7 @@ impl MeowLoad {
                             )
                             .child(div().text_color(rgb(MUTED)).child("free"))
                     })
-                })
-                .child(
-                    Button::new("import")
-                        .label("Import history")
-                        .on_click(cx.listener(|view, _, _, cx| view.import_history(cx))),
-                )
-                .child(
-                    Button::new("clear")
-                        .label("Clear history")
-                        .disabled(self.history.iter().all(|item| item.status == "downloading"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.history.retain(|item| item.status == "downloading");
-                            this.persist();
-                            cx.notify();
-                        })),
-                ),
+                }),
         );
         let active_count = self
             .history
@@ -1430,11 +1592,12 @@ impl Render for MeowLoad {
                     .bg(rgb(RAIL))
                     .children(
                         [
-                            ("Downloads", DOWNLOAD_ICON, false),
-                            ("Terminal", TERMINAL_ICON, true),
+                            ("Downloads", DOWNLOAD_ICON, Page::Downloads),
+                            ("Terminal", TERMINAL_ICON, Page::Terminal),
+                            ("Settings", SETTINGS_ICON, Page::Settings),
                         ]
-                        .map(|(label, icon, terminal)| {
-                            let selected = self.show_terminal == terminal;
+                        .map(|(label, icon, page)| {
+                            let selected = self.page == page;
                             Button::new(label)
                                 .tooltip(label)
                                 .when(selected, |button| button.primary())
@@ -1446,8 +1609,8 @@ impl Render for MeowLoad {
                                     })),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.show_terminal = terminal;
-                                    if terminal {
+                                    this.page = page;
+                                    if page == Page::Terminal {
                                         this.terminal_scroll.scroll_to_bottom();
                                     }
                                     cx.notify();
@@ -1460,10 +1623,10 @@ impl Render for MeowLoad {
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
-                    .child(if self.show_terminal {
-                        self.terminal_view(cx).into_any_element()
-                    } else {
-                        self.downloads_view(cx).into_any_element()
+                    .child(match self.page {
+                        Page::Downloads => self.downloads_view(cx).into_any_element(),
+                        Page::Terminal => self.terminal_view(cx).into_any_element(),
+                        Page::Settings => self.settings_view(cx).into_any_element(),
                     }),
             )
     }
@@ -1517,4 +1680,29 @@ fn main() {
             .expect("open MeowLoad window");
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::Settings;
+
+    #[test]
+    fn settings_use_defaults_and_can_be_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        assert!(Settings::load(path).download_folder.is_empty());
+
+        let saved = Settings {
+            download_folder: "Custom Media Folder".into(),
+            warp_port: "40000".parse().ok(),
+        };
+        saved.save(path).unwrap();
+        let loaded = Settings::load(path);
+        assert_eq!(loaded.download_folder, saved.download_folder);
+        assert_eq!(loaded.warp_port.unwrap().get(), 40000);
+
+        Settings::default().save(path).unwrap();
+        assert!(Settings::load(path).download_folder.is_empty());
+        assert!(Settings::load(path).warp_port.is_none());
+    }
 }
